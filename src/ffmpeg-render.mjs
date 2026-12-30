@@ -144,6 +144,9 @@ export async function exportVerticalSpinoff({
 
   const resolvedCues =
     Array.isArray(cues) && cues.length > 0 ? cues : srtPath ? parseSrtFile(srtPath) : [];
+  const srcProbe = await probeMedia(absVideo).catch(() => null);
+  const srcVideoStream = (srcProbe?.streams || []).find((s) => s.codec_type === "video");
+  const srcFps = parseFrameRate(srcVideoStream?.r_frame_rate || srcVideoStream?.avg_frame_rate) || 24;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-vertical-"));
   try {
@@ -174,7 +177,7 @@ export async function exportVerticalSpinoff({
     const bgChain =
       safeBgStyle === "blur"
         ? `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos:out_color_matrix=bt709,crop=${W}:${H},gblur=sigma=${safeSigma},eq=brightness=-0.12:saturation=0.85[bg]`
-        : `color=c=black:s=${W}x${H}[bg]`;
+        : `color=c=black:s=${W}x${H}:r=${srcFps}[bg]`;
 
     const fgChain = `[0:v]scale=${W}:${fgH}:force_original_aspect_ratio=decrease:flags=lanczos:out_color_matrix=bt709,pad=${W}:${fgH}:(ow-iw)/2:(oh-ih)/2:color=black[fg]`;
     const compChain = bannerPng
@@ -526,6 +529,7 @@ export async function renderProject({
         path.dirname(targetOut),
         `${path.basename(targetOut, path.extname(targetOut))}_vertical.mp4`
       );
+      const { bottomMarginPx: _ignoreLandscapeMargin, fontSize: _ignoreLandscapeFont, ...sharedVisualStyle } = subtitleStyle || {};
       verticalSpinoffResult = await exportVerticalSpinoff({
         videoPath: workingVideo,
         outputPath: verticalOutputPath || defaultVertOut,
@@ -533,7 +537,7 @@ export async function renderProject({
         title: verticalTitle,
         subtitle: verticalSubtitle,
         cues: vertCues,
-        subtitleStyle,
+        subtitleStyle: sharedVisualStyle,
         crf,
       });
     }

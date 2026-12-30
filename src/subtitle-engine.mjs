@@ -520,6 +520,8 @@ export async function renderTitleBannerOverlayPng({
   try {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
     const safeTop = Math.max(80, Math.min(Math.round(height * 0.35), Math.round(Number(topMarginPx) || 230)));
+    const titleLen = cleanTitle.length;
+    const titleFontSize = titleLen > 16 ? 44 : titleLen > 10 ? 54 : 68;
     const html = `<!doctype html>
 <html>
 <head>
@@ -535,7 +537,8 @@ export async function renderTitleBannerOverlayPng({
   }
   .stage {
     width: 100%;
-    height: 100%;
+    max-height: 556px;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -545,7 +548,7 @@ export async function renderTitleBannerOverlayPng({
     text-align: center;
   }
   .title {
-    font-size: 68px;
+    font-size: ${titleFontSize}px;
     font-weight: 800;
     line-height: 1.25;
     letter-spacing: 3px;

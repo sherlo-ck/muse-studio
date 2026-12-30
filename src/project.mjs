@@ -385,6 +385,7 @@ export function buildSeriesResumePacket(projectNameOrPath) {
       cliffhanger: e.cliffhanger || "",
       ending_frame_path: e.ending_frame_path && fs.existsSync(e.ending_frame_path) ? e.ending_frame_path : null,
       final_video_path: e.final_video_path && fs.existsSync(e.final_video_path) ? e.final_video_path : null,
+      vertical_video_path: e.vertical_video_path && fs.existsSync(e.vertical_video_path) ? e.vertical_video_path : null,
       cover_path: e.cover_path && fs.existsSync(e.cover_path) ? e.cover_path : null,
     })),
     previousEpisodeHandoff: lastEp
