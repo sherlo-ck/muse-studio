@@ -13,7 +13,7 @@ import {
   updateConcurrencyConfig,
   updateSlotConfig,
 } from "./config.mjs";
-import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
 import { runEpisodePipeline } from "./episode-pipeline.mjs";
 import {
   checkSlotSession,
@@ -703,6 +703,15 @@ server.registerTool(
           })
         )
         .optional(),
+      export_vertical_spinoff: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Also derive a 9:16 (1080x1920) vertical spinoff with blurred background, uncropped centered 16:9 frame, optional title banner, and vertical captions"),
+      vertical_bg_style: z.enum(["blur", "black"]).optional().default("blur"),
+      vertical_title: z.string().optional().default(""),
+      vertical_subtitle: z.string().optional().default(""),
+      vertical_output_path: z.string().optional(),
     },
   },
   async ({
@@ -723,6 +732,11 @@ server.registerTool(
     burn_subtitles,
     srt_path,
     subtitle_cues,
+    export_vertical_spinoff,
+    vertical_bg_style,
+    vertical_title,
+    vertical_subtitle,
+    vertical_output_path,
   }) => {
     const res = await renderProject({
       project,
@@ -742,6 +756,11 @@ server.registerTool(
       burnSubtitles: burn_subtitles,
       srtPath: srt_path,
       subtitleCues: subtitle_cues,
+      exportVerticalSpinoff: export_vertical_spinoff,
+      verticalBgStyle: vertical_bg_style,
+      verticalTitle: vertical_title,
+      verticalSubtitle: vertical_subtitle,
+      verticalOutputPath: vertical_output_path,
     });
     return jsonResult(res);
   }
@@ -1040,6 +1059,14 @@ server.registerTool(
       bgm_ducking: z.boolean().optional().default(true),
       burn_subtitles: z.boolean().optional().default(true),
       output_path: z.string().optional(),
+      export_vertical_spinoff: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("When shooting 16:9 widescreen, also derive a 9:16 vertical spinoff with blurred background & vertical subtitles at zero Muse quota cost"),
+      vertical_bg_style: z.enum(["blur", "black"]).optional().default("blur"),
+      vertical_title: z.string().optional().default(""),
+      vertical_subtitle: z.string().optional().default(""),
       frames_per_clip: z.number().int().min(1).max(6).optional().default(3),
       tile_width: z.number().int().min(160).max(480).optional().default(260),
       visible: z.boolean().optional().default(false),
@@ -1062,6 +1089,10 @@ server.registerTool(
     bgm_ducking,
     burn_subtitles,
     output_path,
+    export_vertical_spinoff,
+    vertical_bg_style,
+    vertical_title,
+    vertical_subtitle,
     frames_per_clip,
     tile_width,
     visible,
@@ -1083,6 +1114,10 @@ server.registerTool(
       bgmDucking: bgm_ducking,
       burnSubtitles: burn_subtitles,
       renderOutputPath: output_path,
+      exportVerticalSpinoff: export_vertical_spinoff,
+      verticalBgStyle: vertical_bg_style,
+      verticalTitle: vertical_title,
+      verticalSubtitle: vertical_subtitle,
       framesPerClip: frames_per_clip,
       tileWidth: tile_width,
       visible,
@@ -1192,6 +1227,63 @@ server.registerTool(
         ? await extractVideoSlice(video_path, { startSec: start_sec, durationSec: duration_sec, outputPath: output_path })
         : null;
     return jsonResult({ health, slice });
+  }
+);
+
+// 24. Derive a 9:16 vertical spinoff from any 16:9 widescreen video (zero Muse quota)
+server.registerTool(
+  "studio_export_vertical",
+  {
+    title: "Derive 9:16 Vertical Spinoff from 16:9 Video",
+    description:
+      "Convert any 16:9 widescreen MP4 into a 1080x1920 vertical social-feed spinoff locally via FFmpeg at zero Muse quota cost: keeps full uncropped 16:9 video centered, fills top/bottom with live Gaussian blur (or cinema black), optional top title/subtitle banner, and optional synced CJK captions below the frame.",
+    inputSchema: {
+      video_path: z.string().min(1),
+      output_path: z.string().optional(),
+      bg_style: z.enum(["blur", "black"]).optional().default("blur"),
+      blur_sigma: z.number().min(4).max(60).optional().default(28),
+      title: z.string().optional().default(""),
+      subtitle: z.string().optional().default(""),
+      srt_path: z.string().optional(),
+      project: z.string().optional().describe("Optional project slug to pull timed subtitles from shot-manifest.json"),
+      episode: z.number().int().min(1).optional().default(1),
+      transition_sec: z.number().min(0).max(2).optional().default(0),
+      crf: z.number().int().min(12).max(28).optional().default(18),
+    },
+  },
+  async ({
+    video_path,
+    output_path,
+    bg_style,
+    blur_sigma,
+    title,
+    subtitle,
+    srt_path,
+    project,
+    episode,
+    transition_sec,
+    crf,
+  }) => {
+    let cues = null;
+    if (!srt_path && project) {
+      cues = await buildSubtitlesFromManifest(project, {
+        episode,
+        transitionSec: transition_sec,
+        maxCharsPerLine: 15,
+      });
+    }
+    const res = await exportVerticalSpinoff({
+      videoPath: video_path,
+      outputPath: output_path,
+      bgStyle: bg_style,
+      blurSigma: blur_sigma,
+      title,
+      subtitle,
+      cues,
+      srtPath: srt_path || null,
+      crf,
+    });
+    return jsonResult(res);
   }
 );
 

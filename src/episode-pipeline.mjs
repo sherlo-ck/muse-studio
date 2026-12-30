@@ -57,6 +57,10 @@ export async function runEpisodePipeline({
   bgmDucking = true,
   burnSubtitles = true,
   renderOutputPath = null,
+  exportVerticalSpinoff = false,
+  verticalBgStyle = "blur",
+  verticalTitle = "",
+  verticalSubtitle = "",
   framesPerClip = 3,
   tileWidth = 260,
   visible = false,
@@ -331,6 +335,10 @@ export async function runEpisodePipeline({
       bgmDucking,
       burnSubtitles,
       matchSourceFps: true,
+      exportVerticalSpinoff,
+      verticalBgStyle,
+      verticalTitle: verticalTitle || updatedManifest.title || "",
+      verticalSubtitle,
     });
   }
 
@@ -355,6 +363,7 @@ export async function runEpisodePipeline({
     episode_number: epPaths.episodeNumber,
     title: updatedManifest.title || epPaths.episodeTag,
     final_video_path: renderResult?.outputPath || undefined,
+    vertical_video_path: renderResult?.verticalSpinoff?.outputPath || undefined,
     ending_frame_path: endingFramePath || undefined,
     status: preserveCompleted ? prevEpRec.status : allDone ? "review" : "in_progress",
   });
@@ -377,6 +386,7 @@ export async function runEpisodePipeline({
       ? {
           outputPath: renderResult.outputPath,
           srtPath: renderResult.subtitles?.srtPath || null,
+          verticalSpinoffPath: renderResult.verticalSpinoff?.outputPath || null,
           durationSec: renderResult.durationSec,
           fps: renderResult.fps,
           resolution: renderResult.resolution,

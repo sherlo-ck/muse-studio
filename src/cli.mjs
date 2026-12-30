@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { addSlotConfig, listSlotIds, removeSlotConfig, updateConcurrencyConfig } from "./config.mjs";
-import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
 import {
   checkSlotSession,
   dispatchToSlot,
@@ -32,7 +32,8 @@ Usage:
   node src/cli.mjs extract-frame <video.mp4> [out.png]
   node src/cli.mjs inspect <video.mp4> [qc_sheet.png]
   node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]
-  node src/cli.mjs render <project-name> [output.mp4] [--transition fade] [--bgm music.mp3] [--subtitles]
+  node src/cli.mjs render <project-name> [output.mp4] [--transition fade] [--bgm music.mp3] [--subtitles] [--vertical]
+  node src/cli.mjs vertical <video.mp4> [out.mp4] [--bg blur|black] [--title "剧名"] [--subtitle "第一集"] [--srt file.srt]
 `);
 }
 
@@ -200,8 +201,46 @@ async function main() {
     const transition = parseFlag(args, "--transition") || "none";
     const bgmPath = parseFlag(args, "--bgm") || undefined;
     const burnSubtitles = args.includes("--subtitles");
+    const exportVertical = args.includes("--vertical");
+    const verticalBgStyle = parseFlag(args, "--bg") || "blur";
+    const verticalTitle = parseFlag(args, "--title") || "";
+    const verticalSubtitle = parseFlag(args, "--subtitle") || "";
     if (!project) throw new Error("Specify project name");
-    console.log(JSON.stringify(await renderProject({ project, outputPath, transition, bgmPath, burnSubtitles }), null, 2));
+    console.log(
+      JSON.stringify(
+        await renderProject({
+          project,
+          outputPath,
+          transition,
+          bgmPath,
+          burnSubtitles,
+          exportVerticalSpinoff: exportVertical,
+          verticalBgStyle,
+          verticalTitle,
+          verticalSubtitle,
+        }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "vertical") {
+    const video = args[0];
+    const out = args[1] && !args[1].startsWith("--") ? args[1] : undefined;
+    const bgStyle = parseFlag(args, "--bg") || "blur";
+    const title = parseFlag(args, "--title") || "";
+    const subtitle = parseFlag(args, "--subtitle") || "";
+    const srtPath = parseFlag(args, "--srt") || null;
+    if (!video) throw new Error("Usage: vertical <video.mp4> [out.mp4] [--bg blur|black] [--title ...] [--srt file.srt]");
+    console.log(
+      JSON.stringify(
+        await exportVerticalSpinoff({ videoPath: video, outputPath: out, bgStyle, title, subtitle, srtPath }),
+        null,
+        2
+      )
+    );
     return;
   }
 

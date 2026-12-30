@@ -493,6 +493,99 @@ async function renderSubtitleOverlayPngs(cues, { width, height, aspectRatio, out
 }
 
 /**
+ * Render a crisp CJK-safe transparent top title/subtitle banner PNG for vertical spinoff videos
+ * (placed safely above the centered 16:9 frame and below top phone status bars).
+ */
+export async function renderTitleBannerOverlayPng({
+  width = 1080,
+  height = 1920,
+  title = "",
+  subtitle = "",
+  topMarginPx = 230,
+  outPath,
+}) {
+  const cleanTitle = String(title || "").trim();
+  const cleanSubtitle = String(subtitle || "").trim();
+  if (!cleanTitle && !cleanSubtitle) return null;
+
+  const cfg = loadAccountsConfig();
+  const targetOut = path.resolve(outPath);
+  fs.mkdirSync(path.dirname(targetOut), { recursive: true });
+
+  const browser = await chromium.launch({
+    channel: cfg.chrome_channel || "chrome",
+    headless: true,
+    args: ["--no-sandbox", "--disable-gpu"],
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+    const safeTop = Math.max(80, Math.min(Math.round(height * 0.35), Math.round(Number(topMarginPx) || 230)));
+    const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${width}px;
+    height: ${height}px;
+    background: transparent;
+    overflow: hidden;
+    font-family: "PingFang SC", "Hiragino Sans GB", "STHeiti", "Helvetica Neue", Arial, sans-serif;
+  }
+  .stage {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: ${safeTop}px;
+    padding-left: 64px;
+    padding-right: 64px;
+    text-align: center;
+  }
+  .title {
+    font-size: 68px;
+    font-weight: 800;
+    line-height: 1.25;
+    letter-spacing: 3px;
+    color: #F7E3B5;
+    -webkit-text-stroke: 2.5px rgba(0, 0, 0, 0.85);
+    paint-order: stroke fill;
+    text-shadow: 0 6px 22px rgba(0, 0, 0, 0.92);
+    word-break: break-word;
+  }
+  .subtitle {
+    margin-top: 18px;
+    padding: 8px 26px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.5);
+    border: 1px solid rgba(247, 227, 181, 0.45);
+    font-size: 36px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 2px;
+    color: #FFFFFF;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9);
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    ${cleanTitle ? `<div class="title">${escapeHtml(cleanTitle)}</div>` : ""}
+    ${cleanSubtitle ? `<div class="subtitle">${escapeHtml(cleanSubtitle)}</div>` : ""}
+  </div>
+</body>
+</html>`;
+    await page.setContent(html, { waitUntil: "load" });
+    await page.screenshot({ path: targetOut, omitBackground: true });
+    return targetOut;
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+/**
  * Burn styled subtitles onto an MP4 using FFmpeg native overlay filter (works without libass/drawtext).
  */
 export async function burnSubtitlesToVideo({

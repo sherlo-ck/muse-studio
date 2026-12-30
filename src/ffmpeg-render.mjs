@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { formatEpisodeTag, readShotManifest, resolveEpisodePaths, resolveProjectDir, upsertShots } from "./project.mjs";
-import { buildSubtitlesFromManifest, burnSubtitlesToVideo, parseSrtFile } from "./subtitle-engine.mjs";
+import {
+  buildSubtitlesFromManifest,
+  burnSubtitlesToVideo,
+  parseSrtFile,
+  renderTitleBannerOverlayPng,
+} from "./subtitle-engine.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +23,7 @@ const RESOLUTION_MAP = {
 };
 
 const ALLOWED_TRANSITIONS = new Set(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]);
+const ALLOWED_VERTICAL_BG = new Set(["blur", "black"]);
 
 async function runFfmpeg(args) {
   try {
@@ -107,8 +113,129 @@ function parseFrameRate(rawFps) {
 }
 
 /**
+ * Derive a crisp 9:16 (1080x1920) vertical spinoff from a 16:9 widescreen video at zero Muse quota cost:
+ * keeps the full uncropped 16:9 picture in the visual center (y=580..1188), fills top/bottom with
+ * dynamic synchronized Gaussian blur (or cinema letterbox black), optional top CJK title banner,
+ * and optional synced CJK captions placed cleanly just below the widescreen frame (above platform dead zones).
+ */
+export async function exportVerticalSpinoff({
+  videoPath,
+  outputPath,
+  bgStyle = "blur",
+  blurSigma = 28,
+  title = "",
+  subtitle = "",
+  cues = null,
+  srtPath = null,
+  subtitleStyle = {},
+  crf = 18,
+}) {
+  const absVideo = path.resolve(videoPath);
+  if (!fs.existsSync(absVideo)) {
+    throw new Error(`Source video not found: ${absVideo}`);
+  }
+  const safeBgStyle = ALLOWED_VERTICAL_BG.has(bgStyle) ? bgStyle : "blur";
+  const safeSigma = Math.max(4, Math.min(60, Number(blurSigma) || 28));
+
+  const targetOut = outputPath
+    ? path.resolve(outputPath)
+    : path.join(path.dirname(absVideo), `${path.basename(absVideo, path.extname(absVideo))}_vertical.mp4`);
+  fs.mkdirSync(path.dirname(targetOut), { recursive: true });
+
+  const resolvedCues =
+    Array.isArray(cues) && cues.length > 0 ? cues : srtPath ? parseSrtFile(srtPath) : [];
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-vertical-"));
+  try {
+    const W = 1080;
+    const H = 1920;
+    const fgH = 608; // exact 16:9 height for 1080 width (even integer)
+    const fgY = 580; // leaves 580px top for title banner and 732px bottom for captions + platform UI
+
+    const bannerPng =
+      String(title || "").trim() || String(subtitle || "").trim()
+        ? await renderTitleBannerOverlayPng({
+            width: W,
+            height: H,
+            title,
+            subtitle,
+            topMarginPx: 230,
+            outPath: path.join(tmpDir, "title_banner.png"),
+          })
+        : null;
+
+    const baseVerticalPath = resolvedCues.length > 0 ? path.join(tmpDir, "vertical_base.mp4") : targetOut;
+
+    const args = ["-y", "-i", absVideo];
+    if (bannerPng) {
+      args.push("-i", bannerPng);
+    }
+
+    const bgChain =
+      safeBgStyle === "blur"
+        ? `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos:out_color_matrix=bt709,crop=${W}:${H},gblur=sigma=${safeSigma},eq=brightness=-0.12:saturation=0.85[bg]`
+        : `color=c=black:s=${W}x${H}[bg]`;
+
+    const fgChain = `[0:v]scale=${W}:${fgH}:force_original_aspect_ratio=decrease:flags=lanczos:out_color_matrix=bt709,pad=${W}:${fgH}:(ow-iw)/2:(oh-ih)/2:color=black[fg]`;
+    const compChain = bannerPng
+      ? `[bg][fg]overlay=0:${fgY}:shortest=1[mid];[mid][1:v]overlay=0:0[vout]`
+      : `[bg][fg]overlay=0:${fgY}:shortest=1[vout]`;
+
+    args.push(
+      "-filter_complex", `${bgChain};${fgChain};${compChain}`,
+      "-map", "[vout]",
+      "-map", "0:a?",
+      "-c:v", "libx264",
+      "-preset", "medium",
+      "-crf", String(crf),
+      "-pix_fmt", "yuv420p",
+      "-colorspace", "bt709",
+      "-color_trc", "bt709",
+      "-color_primaries", "bt709",
+      "-c:a", "copy",
+      "-movflags", "+faststart",
+      baseVerticalPath
+    );
+    await runFfmpeg(args);
+
+    let subtitleResult = null;
+    if (resolvedCues.length > 0) {
+      // Place captions just below the 16:9 frame (y ~ 1280-1430), well above the bottom 19% dead zone
+      subtitleResult = await burnSubtitlesToVideo({
+        videoPath: baseVerticalPath,
+        cues: resolvedCues,
+        outputPath: targetOut,
+        aspectRatio: "9:16",
+        style: {
+          fontSize: 50,
+          bottomMarginPx: 500,
+          ...subtitleStyle,
+        },
+        crf,
+      });
+    }
+
+    const probe = await probeMedia(targetOut);
+    const vStream = (probe?.streams || []).find((s) => s.codec_type === "video");
+    return {
+      sourcePath: absVideo,
+      outputPath: targetOut,
+      bgStyle: safeBgStyle,
+      resolution: `${vStream?.width || W}x${vStream?.height || H}`,
+      fps: parseFrameRate(vStream?.r_frame_rate || vStream?.avg_frame_rate) || null,
+      durationSec: Number(Number(probe?.format?.duration || 0).toFixed(2)),
+      bytes: fs.statSync(targetOut).size,
+      subtitles: subtitleResult ? { srtPath: subtitleResult.srtPath, cueCount: subtitleResult.cueCount } : null,
+      titleApplied: Boolean(bannerPng),
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Normalize, apply optional xfade transitions, optional BGM with sidechain ducking,
- * and optional styled CJK subtitle burn-in into one distribution-ready MP4.
+ * optional styled CJK subtitle burn-in, and optional 9:16 vertical spinoff export into distribution-ready MP4(s).
  */
 export async function renderProject({
   project,
@@ -129,6 +256,11 @@ export async function renderProject({
   srtPath,
   subtitleCues,
   subtitleStyle = {},
+  exportVerticalSpinoff: shouldExportVertical = false,
+  verticalBgStyle = "blur",
+  verticalTitle = "",
+  verticalSubtitle = "",
+  verticalOutputPath = null,
 }) {
   if (!ALLOWED_TRANSITIONS.has(transition)) {
     throw new Error(`Unsupported transition "${transition}". Allowed: ${Array.from(ALLOWED_TRANSITIONS).join(", ")}`);
@@ -340,6 +472,7 @@ export async function renderProject({
 
     // Step 4: Optional subtitle burn-in (SRT / explicit cues / auto-built from project manifest)
     let subtitleResult = null;
+    let resolvedCues = null;
     const shouldBurnSubs = Boolean(burnSubtitles || srtPath || (subtitleCues && subtitleCues.length > 0));
     if (shouldBurnSubs) {
       let cues = subtitleCues;
@@ -354,10 +487,11 @@ export async function renderProject({
           });
         }
       }
-      if (cues && cues.length > 0) {
+      resolvedCues = cues && cues.length > 0 ? cues : null;
+      if (resolvedCues) {
         subtitleResult = await burnSubtitlesToVideo({
           videoPath: workingVideo,
-          cues,
+          cues: resolvedCues,
           outputPath: targetOut,
           aspectRatio: effectiveAspect,
           style: subtitleStyle,
@@ -368,6 +502,40 @@ export async function renderProject({
       }
     } else {
       fs.copyFileSync(workingVideo, targetOut);
+    }
+
+    // Step 5: Optional 9:16 vertical spinoff derived from clean unsubtitled workingVideo (zero double-caption overlap)
+    let verticalSpinoffResult = null;
+    if (shouldExportVertical) {
+      let vertCues = resolvedCues;
+      if (!vertCues && shouldBurnSubs && projectDir) {
+        vertCues = await buildSubtitlesFromManifest(projectDir, {
+          episode,
+          transitionSec: effectiveTransitionSec,
+          maxCharsPerLine: 15,
+        }).catch(() => null);
+      } else if (shouldBurnSubs && projectDir && effectiveAspect !== "9:16" && !subtitleCues && !srtPath) {
+        // Re-wrap dialogue lines shorter for 9:16 vertical readability
+        vertCues = await buildSubtitlesFromManifest(projectDir, {
+          episode,
+          transitionSec: effectiveTransitionSec,
+          maxCharsPerLine: 15,
+        }).catch(() => resolvedCues);
+      }
+      const defaultVertOut = path.join(
+        path.dirname(targetOut),
+        `${path.basename(targetOut, path.extname(targetOut))}_vertical.mp4`
+      );
+      verticalSpinoffResult = await exportVerticalSpinoff({
+        videoPath: workingVideo,
+        outputPath: verticalOutputPath || defaultVertOut,
+        bgStyle: verticalBgStyle,
+        title: verticalTitle,
+        subtitle: verticalSubtitle,
+        cues: vertCues,
+        subtitleStyle,
+        crf,
+      });
     }
 
     const probe = await probeMedia(targetOut);
@@ -388,6 +556,7 @@ export async function renderProject({
       transitionSec: effectiveTransitionSec,
       bgmMixed: Boolean(absBgm),
       subtitles: subtitleResult ? { srtPath: subtitleResult.srtPath, cueCount: subtitleResult.cueCount } : null,
+      verticalSpinoff: verticalSpinoffResult,
       durationSec: Number(durationSec.toFixed(2)),
       bytes: fs.statSync(targetOut).size,
     };
