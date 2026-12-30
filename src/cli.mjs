@@ -3,6 +3,7 @@ import { addSlotConfig, listSlotIds, removeSlotConfig } from "./config.mjs";
 import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
 import { checkSlotSession, dispatchToSlot, getAllSlotsStatus, loginSlotInteractive } from "./muse-driver.mjs";
 import { initProject, listProjects } from "./project.mjs";
+import { buildSubtitlesFromManifest, burnSubtitlesToVideo, inspectClipContactSheet, parseSrtFile } from "./subtitle-engine.mjs";
 
 const [, , cmd, ...args] = process.argv;
 
@@ -18,7 +19,9 @@ Usage:
   node src/cli.mjs init <project-name> [9:16|16:9]
   node src/cli.mjs dispatch <slotId> "<prompt>" [--attach path1,path2] [--out dir] [--visible]
   node src/cli.mjs extract-frame <video.mp4> [out.png]
-  node src/cli.mjs render <project-name> [output.mp4]
+  node src/cli.mjs inspect <video.mp4> [qc_sheet.png]
+  node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]
+  node src/cli.mjs render <project-name> [output.mp4] [--transition fade] [--bgm music.mp3] [--subtitles]
 `);
 }
 
@@ -109,11 +112,33 @@ async function main() {
     return;
   }
 
+  if (cmd === "inspect") {
+    const video = args[0];
+    const out = args[1];
+    if (!video) throw new Error("Specify video path");
+    console.log(JSON.stringify(await inspectClipContactSheet(video, out), null, 2));
+    return;
+  }
+
+  if (cmd === "subtitle") {
+    const project = args[0];
+    const video = args[1];
+    const out = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+    const srtFile = parseFlag(args, "--srt");
+    if (!project || !video) throw new Error("Usage: subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]");
+    const cues = srtFile ? parseSrtFile(srtFile) : await buildSubtitlesFromManifest(project);
+    console.log(JSON.stringify(await burnSubtitlesToVideo({ videoPath: video, cues, outputPath: out }), null, 2));
+    return;
+  }
+
   if (cmd === "render") {
     const project = args[0];
-    const outputPath = args[1];
+    const outputPath = args[1] && !args[1].startsWith("--") ? args[1] : undefined;
+    const transition = parseFlag(args, "--transition") || "none";
+    const bgmPath = parseFlag(args, "--bgm") || undefined;
+    const burnSubtitles = args.includes("--subtitles");
     if (!project) throw new Error("Specify project name");
-    console.log(JSON.stringify(await renderProject({ project, outputPath }), null, 2));
+    console.log(JSON.stringify(await renderProject({ project, outputPath, transition, bgmPath, burnSubtitles }), null, 2));
     return;
   }
 

@@ -14,6 +14,13 @@ import {
 import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
 import { checkSlotSession, dispatchToSlot, getAllSlotsStatus, reserveLeastBusySlot } from "./muse-driver.mjs";
 import {
+  buildSubtitlesFromManifest,
+  burnSubtitlesToVideo,
+  inspectClipContactSheet,
+  parseSrtFile,
+  transcribeWithWhisper,
+} from "./subtitle-engine.mjs";
+import {
   initProject,
   listProjects,
   readCharacterBible,
@@ -553,13 +560,13 @@ server.registerTool(
   }
 );
 
-// 13. Render / assemble final video via local FFmpeg
+// 13. Render / assemble final video via local FFmpeg (with xfade, BGM ducking, and optional CJK subtitle burn-in)
 server.registerTool(
   "studio_render",
   {
     title: "Assemble & Render Final Video (FFmpeg)",
     description:
-      "Concatenate project shots (preferring edited_clip_path over clip_path) or explicit clip_paths, upscale/fit to target aspect ratio (e.g. 1080x1920), normalize audio to -14 LUFS, and output final MP4.",
+      "Concatenate project shots (preferring edited_clip_path over clip_path) or explicit clip_paths, upscale/fit to target aspect ratio (e.g. 1080x1920), apply optional smooth xfade transitions, optional BGM mixing with voice ducking, optional styled CJK subtitle burn-in, and normalize audio to -14 LUFS.",
     inputSchema: {
       project: z.string().optional(),
       clip_paths: z.array(z.string()).optional(),
@@ -568,9 +575,41 @@ server.registerTool(
       fps: z.number().int().min(12).max(60).optional(),
       normalize_audio: z.boolean().optional().default(true),
       crf: z.number().int().min(12).max(28).optional().default(18),
+      transition: z.enum(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]).optional().default("none"),
+      transition_sec: z.number().min(0.1).max(2.0).optional().default(0.4),
+      bgm_path: z.string().optional().describe("Optional background music audio file (.mp3/.wav/.m4a)"),
+      bgm_volume: z.number().min(0.02).max(1.0).optional().default(0.18),
+      bgm_ducking: z.boolean().optional().default(true).describe("Auto-duck BGM volume under voice dialogue via sidechain compression"),
+      burn_subtitles: z.boolean().optional().default(false).describe("Burn CJK-safe styled subtitles from srt_path, subtitle_cues, or shot-manifest.json dialogues"),
+      srt_path: z.string().optional(),
+      subtitle_cues: z
+        .array(
+          z.object({
+            start: z.number().min(0),
+            end: z.number().positive(),
+            text: z.string().min(1),
+          })
+        )
+        .optional(),
     },
   },
-  async ({ project, clip_paths, output_path, aspect_ratio, fps, normalize_audio, crf }) => {
+  async ({
+    project,
+    clip_paths,
+    output_path,
+    aspect_ratio,
+    fps,
+    normalize_audio,
+    crf,
+    transition,
+    transition_sec,
+    bgm_path,
+    bgm_volume,
+    bgm_ducking,
+    burn_subtitles,
+    srt_path,
+    subtitle_cues,
+  }) => {
     const res = await renderProject({
       project,
       clipPaths: clip_paths,
@@ -579,8 +618,157 @@ server.registerTool(
       fps,
       normalizeAudio: normalize_audio,
       crf,
+      transition,
+      transitionSec: transition_sec,
+      bgmPath: bgm_path,
+      bgmVolume: bgm_volume,
+      bgmDucking: bgm_ducking,
+      burnSubtitles: burn_subtitles,
+      srtPath: srt_path,
+      subtitleCues: subtitle_cues,
     });
     return jsonResult(res);
+  }
+);
+
+// 14. Visual QC inspection contact sheet generator
+server.registerTool(
+  "studio_inspect_clip",
+  {
+    title: "Generate Visual QC Contact Sheet & Probe Clip",
+    description:
+      "Probe a video clip (duration, resolution, fps, audio) and generate a 3x2 grid contact sheet PNG so the director agent can inspect frames via read_file to catch facial drift, extra fingers, wardrobe glitches, or black frames.",
+    inputSchema: {
+      video_path: z.string().min(1),
+      output_image_path: z.string().optional(),
+      cols: z.number().int().min(1).max(5).optional().default(3),
+      rows: z.number().int().min(1).max(4).optional().default(2),
+      tile_width: z.number().int().min(160).max(720).optional().default(360),
+    },
+  },
+  async ({ video_path, output_image_path, cols, rows, tile_width }) => {
+    const res = await inspectClipContactSheet(video_path, output_image_path, {
+      cols,
+      rows,
+      tileWidth: tile_width,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 15. Subtitle generator & burner (manifest / SRT / custom cues / optional local whisper-cli)
+server.registerTool(
+  "studio_subtitle",
+  {
+    title: "Generate SRT & Burn Styled CJK Subtitles",
+    description:
+      "Generate an .srt file and burn styled CJK-safe subtitles (avoiding vertical platform UI dead zones) onto an MP4 using headless Chrome PNG overlays + FFmpeg overlay filter. Sources: explicit cues, srt_path, project shot-manifest dialogues, or optional local whisper-cli transcription.",
+    inputSchema: {
+      video_path: z.string().min(1),
+      output_path: z.string().optional(),
+      project: z.string().optional().describe("Auto-extract timed dialogue cues from this project's shot-manifest.json"),
+      srt_path: z.string().optional(),
+      cues: z
+        .array(
+          z.object({
+            start: z.number().min(0),
+            end: z.number().positive(),
+            text: z.string().min(1),
+          })
+        )
+        .optional(),
+      use_whisper: z.boolean().optional().default(false),
+      whisper_model_path: z.string().optional(),
+      language: z.string().optional().default("zh"),
+      aspect_ratio: AspectEnum.optional(),
+      transition_sec: z.number().min(0).max(2).optional().default(0),
+      font_size: z.number().int().min(20).max(120).optional(),
+      bottom_margin_px: z.number().int().min(20).max(700).optional(),
+    },
+  },
+  async ({
+    video_path,
+    output_path,
+    project,
+    srt_path,
+    cues,
+    use_whisper,
+    whisper_model_path,
+    language,
+    aspect_ratio,
+    transition_sec,
+    font_size,
+    bottom_margin_px,
+  }) => {
+    let resolvedCues = cues;
+    if ((!resolvedCues || resolvedCues.length === 0) && use_whisper) {
+      const wt = await transcribeWithWhisper(video_path, { modelPath: whisper_model_path, language });
+      resolvedCues = wt.cues;
+    } else if ((!resolvedCues || resolvedCues.length === 0) && srt_path) {
+      resolvedCues = parseSrtFile(srt_path);
+    } else if ((!resolvedCues || resolvedCues.length === 0) && project) {
+      resolvedCues = await buildSubtitlesFromManifest(project, {
+        transitionSec: transition_sec,
+        maxCharsPerLine: aspect_ratio === "16:9" ? 22 : 15,
+      });
+    }
+    const res = await burnSubtitlesToVideo({
+      videoPath: video_path,
+      cues: resolvedCues,
+      outputPath: output_path,
+      aspectRatio: aspect_ratio,
+      style: {
+        ...(font_size ? { fontSize: font_size } : {}),
+        ...(bottom_margin_px ? { bottomMarginPx: bottom_margin_px } : {}),
+      },
+    });
+    return jsonResult(res);
+  }
+);
+
+// 16. Specialized tool: muse1 episode cover / poster generator
+server.registerTool(
+  "muse1_cover",
+  {
+    title: "Muse1: Generate Episode Cover / Thumbnail",
+    description:
+      "Dispatch a high-CTR cover/thumbnail generation task to muse1 (or custom slot) using Muse Image 2 typography + character references, saving into assets/final/.",
+    inputSchema: {
+      project: z.string().min(1),
+      cover_id: z.string().optional().default("cover"),
+      headline_text: z.string().min(1).describe("Exact title text to render cleanly on the cover"),
+      visual_prompt: z.string().min(1).describe("Scene, character expression, framing, and color mood"),
+      aspect_ratio: AspectEnum.optional().default("9:16"),
+      reference_images: z.array(z.string()).optional().default([]),
+      slot: SlotIdSchema.optional(),
+      visible: z.boolean().optional().default(false),
+      timeout_ms: z.number().int().positive().optional(),
+    },
+  },
+  async ({ project, cover_id, headline_text, visual_prompt, aspect_ratio, reference_images, slot, visible, timeout_ms }) => {
+    const targetSlot = slot || "muse1";
+    const projectDir = resolveProjectDir(project);
+    const outDir = path.join(projectDir, "assets", "final");
+    const safeCover = sanitizeFileSegment(cover_id, "cover");
+    const fullPrompt = [
+      `Design a high-impact cinematic episode poster/cover in ${aspect_ratio} using Muse Image 2.`,
+      `Visual composition: ${visual_prompt}`,
+      `Include crisp, bold, accurately spelled headline typography reading exactly: "${headline_text}".`,
+      `Keep typography inside the central safe zone (away from top/bottom 18% platform overlays), strong foreground-background contrast, no garbled extra text.`,
+    ].join("\n");
+
+    const result = await dispatchToSlot({
+      slotId: targetSlot,
+      prompt: fullPrompt,
+      attachments: reference_images,
+      outputDir: outDir,
+      filePrefix: safeCover,
+      expectMedia: "image",
+      newChat: true,
+      timeoutMs: timeout_ms,
+      visible,
+    });
+    return jsonResult(result);
   }
 );
 

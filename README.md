@@ -41,7 +41,21 @@ node src/cli.mjs remove-slot muse4
 
 也可以直接编辑本地 `config/accounts.json`（或在对话中调用 `studio_add_slot` / `studio_configure_slot` / `studio_remove_slot`），支持为每个槽位配置独立的 `role`、`system_prefix` 与 `proxy`（如 `http://127.0.0.1:7897`）。若 Meta 修改网页按钮结构，只需更新 `config/selectors.json`。
 
-## 四、调试模式
+## 四、视频质检、自动字幕与后期合成能力
+
+`muse-studio` MCP 内置全套本地免费后期能力（不依赖第三方付费插件）：
+* **视觉质检接触表 (`studio_inspect_clip`)**：对每个生成的视频片段抽取 3x2 网格帧图 + 媒体体检参数，辅助自动审查人脸、服饰与穿帮。
+* **安全区中文字幕 (`studio_subtitle`)**：自动读取 `shot-manifest.json` 台词（或 `.srt` / 可选本地 `whisper-cli`）生成 `.srt` 并通过无头 Chrome 渲染透明描边 PNG 叠加烧录，自动避开竖屏底部 UI 遮挡区，不依赖 `libass`。
+* **平滑转场与 BGM 闪避混音 (`studio_render`)**：支持 `xfade` 镜头转场、BGM 自动循环配乐并在人声对白处通过 `sidechaincompress` 自动压低音量，整体对齐 `-14 LUFS` 响度。
+* **爆款封面生成 (`muse1_cover`)**：调用 Muse Image 2 结合主角参考图与大字标题排版输出剧集封面。
+
+```bash
+# 命令行快捷调用示例
+node src/cli.mjs inspect ./clip.mp4
+node src/cli.mjs render my-drama --transition fade --bgm ./bgm.mp3 --subtitles
+```
+
+## 五、调试模式
 
 如需在调度时弹出真实浏览器窗口肉眼观察操作过程：
 * 命令行追加 `--visible`
@@ -50,7 +64,7 @@ node src/cli.mjs remove-slot muse4
 
 ---
 
-## 五、免责声明（Disclaimer）
+## 六、免责声明（Disclaimer）
 
 1. **非官方项目声明**：本项目为独立的开源学习、本地 MCP 协议实践与多媒体自动化编排工具，与 Meta Platforms, Inc.、Muse 及任何相关商标持有人均无隶属、授权、赞助或合作关系。
 2. **合法合规使用**：本项目仅在用户本地通过标准浏览器接口编排个人已合法持有的账号会话，以及调用本地 FFmpeg 进行视频后期处理，不包含任何绕过付费机制、破解加密协议或未授权访问的内容。使用者须严格遵守目标平台的服务条款（Terms of Service）、使用规范以及所在国家/地区的法律法规。
