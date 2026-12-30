@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "base_url": "https://muse.ai/",
+  "chrome_channel": "chrome",
+  "default_headless": true,
+  "default_proxy": "",
+  "projects_root": "~/.muse-studio/projects",
+  "profiles_root": "~/.muse-studio/profiles",
+  "logs_root": "~/.muse-studio/logs",
+  "slots": {
+    "muse1": {
+      "label": "角色建模与美术定妆组",
+      "email": "account1@example.com",
+      "role": "character_modeling",
+      "proxy": "",
+      "timeout_ms": 240000,
+      "default_media_kind": "image",
+      "system_prefix": "Use Muse Image 2. Focus on strict character design consistency, clean anatomy, natural skin texture, zero unwanted text artifacts, and cinematic lighting. Output high-resolution visual assets suitable as reference images for downstream video generation."
+    },
+    "muse2": {
+      "label": "主分镜视频产线",
+      "email": "account2@example.com",
+      "role": "video_generation",
+      "proxy": "",
+      "timeout_ms": 420000,
+      "default_media_kind": "video",
+      "system_prefix": "Use Muse Video 2. Follow the exact aspect ratio, duration, camera movement, and synchronized audio/dialogue specifications. Strictly preserve character appearance and wardrobe from the uploaded reference images."
+    },
+    "muse3": {
+      "label": "修片续写与成片质检组",
+      "email": "account3@example.com",
+      "role": "video_edit_and_extend",
+      "proxy": "",
+      "timeout_ms": 420000,
+      "default_media_kind": "video",
+      "system_prefix": "Use Muse Video 2 video editing / clip continuation mode. Preserve untouched background, character identity, and motion continuity from the uploaded source media, applying only the requested localized edits or seamless extension."
+    }
+  }
+}

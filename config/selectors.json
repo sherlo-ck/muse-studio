@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "comment": "Adaptive selector list for https://muse.ai/. Update here if Meta changes DOM attributes.",
+  "new_chat_buttons": [
+    "button[aria-label*='New chat' i]",
+    "button[aria-label*='New' i]",
+    "a[href='/']",
+    "button:has-text('New chat')"
+  ],
+  "composer_inputs": [
+    "textarea[placeholder*='Message' i]",
+    "textarea[aria-label*='Message' i]",
+    "[contenteditable='true'][role='textbox']",
+    "div[contenteditable='true'][aria-label*='Message' i]",
+    "div[contenteditable='true']",
+    "textarea"
+  ],
+  "send_buttons": [
+    "button[aria-label*='Send' i]",
+    "button[type='submit']",
+    "button[data-testid*='send' i]",
+    "button:has(svg[aria-label*='Send' i])"
+  ],
+  "file_inputs": [
+    "input[type='file']"
+  ],
+  "attach_buttons": [
+    "button[aria-label*='Attach' i]",
+    "button[aria-label*='Upload' i]",
+    "button[aria-label*='Add' i]",
+    "button:has-text('+')"
+  ],
+  "stop_or_generating_indicators": [
+    "button[aria-label*='Stop' i]",
+    "[data-testid*='generating' i]",
+    "[aria-busy='true']"
+  ],
+  "assistant_message_blocks": [
+    "[data-message-author-role='assistant']",
+    "[data-testid*='assistant' i]",
+    "article",
+    "main div[dir='auto']"
+  ],
+  "login_wall_markers": [
+    "Log in or create an account",
+    "Enter your code to sign up",
+    "Continue with your Meta Account"
+  ],
+  "waitlist_markers": [
+    "You’re on the waitlist",
+    "You're on the waitlist",
+    "Muse isn’t available in your country",
+    "Muse isn't available in your country"
+  ]
+}

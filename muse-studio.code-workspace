@@ -1,0 +1,14 @@
+{
+  "folders": [
+    {
+      "name": "muse-studio",
+      "path": "."
+    }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/node_modules": true,
+      "**/.DS_Store": true
+    }
+  }
+}
