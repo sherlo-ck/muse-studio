@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveBinary } from "./config.mjs";
 import { formatEpisodeTag, readShotManifest, resolveEpisodePaths, resolveProjectDir, upsertShots } from "./project.mjs";
 import {
   buildSubtitlesFromManifest,
@@ -12,6 +13,8 @@ import {
 } from "./subtitle-engine.mjs";
 
 const execFileAsync = promisify(execFile);
+const FFMPEG_BIN = resolveBinary("ffmpeg");
+const FFPROBE_BIN = resolveBinary("ffprobe");
 
 const RESOLUTION_MAP = {
   "9:16": { width: 1080, height: 1920 },
@@ -27,7 +30,7 @@ const ALLOWED_VERTICAL_BG = new Set(["blur", "black"]);
 
 async function runFfmpeg(args) {
   try {
-    const { stdout, stderr } = await execFileAsync("ffmpeg", args, { maxBuffer: 30 * 1024 * 1024 });
+    const { stdout, stderr } = await execFileAsync(FFMPEG_BIN, args, { maxBuffer: 30 * 1024 * 1024 });
     return { stdout, stderr };
   } catch (err) {
     const detail = err.stderr || err.message;
@@ -37,7 +40,7 @@ async function runFfmpeg(args) {
 
 async function hasAudioStream(filePath) {
   try {
-    const { stdout } = await execFileAsync("ffprobe", [
+    const { stdout } = await execFileAsync(FFPROBE_BIN, [
       "-v", "error",
       "-select_streams", "a",
       "-show_entries", "stream=index",
@@ -51,7 +54,7 @@ async function hasAudioStream(filePath) {
 }
 
 export async function probeMedia(filePath) {
-  const { stdout } = await execFileAsync("ffprobe", [
+  const { stdout } = await execFileAsync(FFPROBE_BIN, [
     "-v", "error",
     "-show_format",
     "-show_streams",

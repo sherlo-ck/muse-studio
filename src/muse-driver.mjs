@@ -40,22 +40,32 @@ function isProcessAlive(pid) {
 }
 
 /**
- * Generic cross-process lockfile with stale-PID recovery.
+ * Generic cross-process lockfile with stale-PID recovery, fd-leak safety, and ownership-verified release.
  */
 async function acquireFileLock(lockPath, label, timeoutMs = 60000) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
   while (Date.now() < deadline) {
     try {
-      const fd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, label, createdAt: new Date().toISOString() }));
-      fs.closeSync(fd);
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token: lockToken, label, createdAt: new Date().toISOString() })
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
       return () => {
         try {
-          fs.unlinkSync(lockPath);
+          const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (current?.token === lockToken) {
+            fs.unlinkSync(lockPath);
+          }
         } catch {
-          // ignore cleanup error
+          // lock already removed or unreadable
         }
       };
     } catch (err) {

@@ -49,11 +49,27 @@ export function sanitizeFileSegment(raw, fallback = "asset") {
 /**
  * Atomic JSON write using temp file + rename to prevent half-written/corrupted state files.
  */
-export function writeJsonAtomic(filePath, data) {
+export function writeJsonAtomic(filePath, data, { mode } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  const opts = mode ? { encoding: "utf8", mode } : { encoding: "utf8" };
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, opts);
+  if (mode) {
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // ignore chmod errors on non-POSIX filesystems
+    }
+  }
   fs.renameSync(tmpPath, filePath);
+}
+
+export function resolveBinary(name) {
+  for (const dir of ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]) {
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return name;
 }
 
 function hasOwn(obj, key) {
@@ -100,7 +116,7 @@ export function loadAccountsConfig() {
   const logsRoot = expandHome(process.env.MUSE_STUDIO_LOGS_ROOT || raw.logs_root || "~/.muse-studio/logs");
 
   fs.mkdirSync(projectsRoot, { recursive: true });
-  fs.mkdirSync(profilesRoot, { recursive: true });
+  fs.mkdirSync(profilesRoot, { recursive: true, mode: 0o700 });
   fs.mkdirSync(logsRoot, { recursive: true });
 
   return {
@@ -119,7 +135,7 @@ export function getConcurrencyConfig() {
 export function updateConcurrencyConfig(patch) {
   const raw = JSON.parse(fs.readFileSync(ACCOUNTS_CONFIG_PATH, "utf8"));
   raw.concurrency = normalizeConcurrencyConfig({ ...(raw.concurrency || {}), ...(patch || {}) });
-  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
+  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw, { mode: 0o600 });
   return raw.concurrency;
 }
 
@@ -141,7 +157,7 @@ export function getSlotConfig(slotId) {
   }
   const slot = cfg.slots[slotId];
   const profileDir = path.join(cfg.profilesRoot, slotId);
-  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   const envProxy = process.env[`MUSE_${slotId.toUpperCase()}_PROXY`] || process.env.MUSE_PROXY || "";
   const effectiveProxy = assertValidProxy(slot.proxy || envProxy || cfg.default_proxy || "");
   return {
@@ -172,7 +188,7 @@ export function updateSlotConfig(slotId, patch) {
     safePatch.permission_prompt_policy = normalizePermissionPolicy(safePatch.permission_prompt_policy, "deny");
   }
   raw.slots[slotId] = { ...raw.slots[slotId], ...safePatch };
-  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
+  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw, { mode: 0o600 });
   return getSlotConfig(slotId);
 }
 
@@ -192,7 +208,7 @@ export function addSlotConfig(slotId, slotData) {
     default_media_kind: slotData.default_media_kind || "any",
     system_prefix: slotData.system_prefix || "",
   };
-  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
+  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw, { mode: 0o600 });
   return getSlotConfig(slotId);
 }
 
@@ -204,7 +220,7 @@ export function removeSlotConfig(slotId) {
   }
   const removed = raw.slots[slotId];
   delete raw.slots[slotId];
-  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
+  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw, { mode: 0o600 });
   return { removedSlotId: slotId, removed, remainingSlots: Object.keys(raw.slots) };
 }
 

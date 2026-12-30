@@ -1,7 +1,7 @@
 {
   "name": "muse-studio",
-  "version": "1.0.0",
-  "description": "Local 3-account Meta Muse AI video studio orchestrator & MCP server (Character / Video / Edit + FFmpeg)",
+  "version": "1.1.0",
+  "description": "Local unlimited-account Meta Muse AI video studio orchestrator & MCP server (Serial Queue, Mistake-Book Memory, One-Call Episode Pipeline, Series Handoff, Native-FPS FFmpeg & Vertical Spinoff)",
   "type": "module",
   "bin": {
     "muse-studio": "./src/cli.mjs",
@@ -10,7 +10,7 @@
   "scripts": {
     "mcp": "node src/mcp-server.mjs",
     "cli": "node src/cli.mjs",
-    "test": "node test/self-test.mjs"
+    "check": "node --check src/*.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",

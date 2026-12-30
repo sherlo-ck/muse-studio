@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
-import { loadAccountsConfig, sanitizeFileSegment } from "./config.mjs";
+import { loadAccountsConfig, resolveBinary, sanitizeFileSegment } from "./config.mjs";
 import { readShotManifest, resolveProjectDir } from "./project.mjs";
 
 const execFileAsync = promisify(execFile);
+const FFMPEG_BIN = resolveBinary("ffmpeg");
+const FFPROBE_BIN = resolveBinary("ffprobe");
 
 const RESOLUTION_MAP = {
   "9:16": { width: 1080, height: 1920 },
@@ -20,7 +22,7 @@ const RESOLUTION_MAP = {
 
 async function runFfmpeg(args) {
   try {
-    return await execFileAsync("ffmpeg", args, { maxBuffer: 30 * 1024 * 1024 });
+    return await execFileAsync(FFMPEG_BIN, args, { maxBuffer: 30 * 1024 * 1024 });
   } catch (err) {
     throw new Error(`ffmpeg failed: ${err.stderr || err.message}`);
   }
@@ -31,7 +33,7 @@ export async function probeVideoInfo(filePath) {
   if (!fs.existsSync(abs)) {
     throw new Error(`Media file not found: ${abs}`);
   }
-  const { stdout } = await execFileAsync("ffprobe", [
+  const { stdout } = await execFileAsync(FFPROBE_BIN, [
     "-v", "error",
     "-show_format",
     "-show_streams",
