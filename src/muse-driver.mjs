@@ -1,11 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { getSlotConfig, loadAccountsConfig, loadSelectorsConfig, sanitizeFileSegment } from "./config.mjs";
+import {
+  getConcurrencyConfig,
+  getSlotConfig,
+  loadAccountsConfig,
+  loadSelectorsConfig,
+  sanitizeFileSegment,
+  writeJsonAtomic,
+} from "./config.mjs";
+import {
+  buildMuseMemorySyncPrompt,
+  buildMuseMistakeBlock,
+  listMistakes,
+  markMistakesSyncedForSlot,
+} from "./mistake-book.mjs";
 
 const slotQueues = new Map();
 const slotPendingCounts = new Map();
 const slotState = new Map();
+
+let globalDispatchQueue = Promise.resolve();
+let videoDispatchQueue = Promise.resolve();
+let globalQueuedTasks = 0;
+let videoQueuedTasks = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -18,16 +40,16 @@ function isProcessAlive(pid) {
 }
 
 /**
- * Cross-process lockfile inside profileDir so CLI login and MCP server never open the same Chrome profile simultaneously.
+ * Generic cross-process lockfile with stale-PID recovery.
  */
-async function acquireCrossProcessLock(profileDir, slotId, timeoutMs = 60000) {
-  const lockPath = path.join(profileDir, ".muse-slot.lock");
+async function acquireFileLock(lockPath, label, timeoutMs = 60000) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     try {
       const fd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, slotId, createdAt: new Date().toISOString() }));
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, label, createdAt: new Date().toISOString() }));
       fs.closeSync(fd);
       return () => {
         try {
@@ -38,7 +60,6 @@ async function acquireCrossProcessLock(profileDir, slotId, timeoutMs = 60000) {
       };
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
-      // Check if lock belongs to a dead process (stale lock recovery)
       try {
         const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
         if (info?.pid && !isProcessAlive(Number(info.pid))) {
@@ -46,7 +67,6 @@ async function acquireCrossProcessLock(profileDir, slotId, timeoutMs = 60000) {
           continue;
         }
       } catch {
-        // If lock file is unreadable and older than 15s, reclaim it
         try {
           const st = fs.statSync(lockPath);
           if (Date.now() - st.mtimeMs > 15000) {
@@ -57,15 +77,196 @@ async function acquireCrossProcessLock(profileDir, slotId, timeoutMs = 60000) {
           continue;
         }
       }
-      await new Promise((r) => setTimeout(r, 400));
+      await sleep(400);
     }
   }
-  throw new Error(`[${slotId}] Profile is currently locked by another process (${lockPath}).`);
+  throw new Error(`[${label}] Timed out waiting for lock (${lockPath}).`);
 }
 
-function withSlotLock(slotId, profileDir, fn) {
-  // Synchronously increment pending count BEFORE awaiting so role load-balancer sees queued tasks immediately.
+async function acquireCrossProcessLock(profileDir, slotId, timeoutMs = 60000) {
+  return acquireFileLock(path.join(profileDir, ".muse-slot.lock"), slotId, timeoutMs);
+}
+
+function getDispatchStatePath(profilesRoot) {
+  return path.join(profilesRoot, ".muse-dispatch-state.json");
+}
+
+function readDispatchState(profilesRoot) {
+  const statePath = getDispatchStatePath(profilesRoot);
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    return {
+      lastTaskFinishedAt: Number(raw.lastTaskFinishedAt) || 0,
+      lastVideoFinishedAt: Number(raw.lastVideoFinishedAt) || 0,
+      lastVideoBusyAt: Number(raw.lastVideoBusyAt) || 0,
+      lastSlotId: raw.lastSlotId || null,
+      slotCooldowns: raw.slotCooldowns && typeof raw.slotCooldowns === "object" ? raw.slotCooldowns : {},
+    };
+  } catch {
+    return {
+      lastTaskFinishedAt: 0,
+      lastVideoFinishedAt: 0,
+      lastVideoBusyAt: 0,
+      lastSlotId: null,
+      slotCooldowns: {},
+    };
+  }
+}
+
+function recordDispatchOutcome(profilesRoot, { slotId, isVideoTask, serviceBusy, busyCooldownMs }) {
+  const statePath = getDispatchStatePath(profilesRoot);
+  const now = Date.now();
+  const state = readDispatchState(profilesRoot);
+  state.lastTaskFinishedAt = now;
+  state.lastSlotId = slotId;
+  if (isVideoTask) {
+    state.lastVideoFinishedAt = now;
+  }
+  const nextCooldowns = {};
+  for (const [k, until] of Object.entries(state.slotCooldowns || {})) {
+    if (Number(until) > now) {
+      nextCooldowns[k] = Number(until);
+    }
+  }
+  if (serviceBusy) {
+    const cd = Math.max(0, Number(busyCooldownMs) || 0);
+    if (isVideoTask) {
+      state.lastVideoBusyAt = now;
+    }
+    if (cd > 0) {
+      nextCooldowns[slotId] = now + cd;
+    }
+  }
+  state.slotCooldowns = nextCooldowns;
+  try {
+    writeJsonAtomic(statePath, state);
+  } catch {
+    // ignore state write error
+  }
+}
+
+function withInProcessQueue(queueKind, fn) {
+  if (queueKind === "global") {
+    globalQueuedTasks += 1;
+    const prev = globalDispatchQueue;
+    const next = prev
+      .catch(() => {})
+      .then(fn)
+      .finally(() => {
+        globalQueuedTasks = Math.max(0, globalQueuedTasks - 1);
+      });
+    globalDispatchQueue = next.catch(() => {});
+    return next;
+  }
+  if (queueKind === "video") {
+    videoQueuedTasks += 1;
+    const prev = videoDispatchQueue;
+    const next = prev
+      .catch(() => {})
+      .then(fn)
+      .finally(() => {
+        videoQueuedTasks = Math.max(0, videoQueuedTasks - 1);
+      });
+    videoDispatchQueue = next.catch(() => {});
+    return next;
+  }
+  return fn();
+}
+
+/**
+ * Enforces cross-process global/video serialization and cooldown spacing to avoid Meta Muse rate limits.
+ * Lock order is always: global -> video -> slot (deadlock-free).
+ */
+export async function withDispatchGate({ slotId, isVideoTask, respectCooldown = true }, fn) {
+  const cfg = loadAccountsConfig();
+  const conc = cfg.concurrency;
+  const serialMode = conc.global_serial
+    ? "global_serial"
+    : isVideoTask && conc.video_serial
+      ? "video_serial"
+      : "parallel";
+  const queueKind = conc.global_serial ? "global" : isVideoTask && conc.video_serial ? "video" : "none";
+
   slotPendingCounts.set(slotId, (slotPendingCounts.get(slotId) || 0) + 1);
+  try {
+    return await withInProcessQueue(queueKind, async () => {
+      const releases = [];
+      try {
+        if (conc.global_serial) {
+          releases.push(
+            await acquireFileLock(
+              path.join(cfg.profilesRoot, ".muse-global-dispatch.lock"),
+              `global:${slotId}`,
+              15 * 60 * 1000
+            )
+          );
+        }
+        if (isVideoTask && conc.video_serial) {
+          releases.push(
+            await acquireFileLock(
+              path.join(cfg.profilesRoot, ".muse-video-dispatch.lock"),
+              `video:${slotId}`,
+              15 * 60 * 1000
+            )
+          );
+        }
+
+        let waitedCooldownMs = 0;
+        if (respectCooldown) {
+          const now = Date.now();
+          const state = readDispatchState(cfg.profilesRoot);
+          const taskGap = state.lastTaskFinishedAt ? state.lastTaskFinishedAt + conc.min_task_gap_ms - now : 0;
+          const videoGap =
+            isVideoTask && state.lastVideoFinishedAt ? state.lastVideoFinishedAt + conc.min_video_gap_ms - now : 0;
+          const busyGap =
+            isVideoTask && state.lastVideoBusyAt ? state.lastVideoBusyAt + conc.busy_cooldown_ms - now : 0;
+          const slotGap = state.slotCooldowns?.[slotId] ? Number(state.slotCooldowns[slotId]) - now : 0;
+          waitedCooldownMs = Math.max(0, taskGap, videoGap, busyGap, slotGap);
+
+          if (waitedCooldownMs > 0) {
+            slotState.set(slotId, {
+              busy: true,
+              lastTaskAt: new Date().toISOString(),
+              lastStatus: "cooling_down",
+              lastError: null,
+            });
+            console.error(
+              `[muse-studio] [${slotId}] Anti-rate-limit cooldown (${serialMode}): waiting ${(waitedCooldownMs / 1000).toFixed(1)}s before dispatch...`
+            );
+            await sleep(waitedCooldownMs);
+          }
+        }
+
+        let outcomeBusy = false;
+        try {
+          const result = await fn({ waitedCooldownMs, serialMode });
+          outcomeBusy = Boolean(result?.serviceBusy);
+          return result;
+        } finally {
+          recordDispatchOutcome(cfg.profilesRoot, {
+            slotId,
+            isVideoTask,
+            serviceBusy: outcomeBusy,
+            busyCooldownMs: conc.busy_cooldown_ms,
+          });
+        }
+      } finally {
+        while (releases.length > 0) {
+          const rel = releases.pop();
+          rel();
+        }
+      }
+    });
+  } finally {
+    const left = Math.max(0, (slotPendingCounts.get(slotId) || 1) - 1);
+    slotPendingCounts.set(slotId, left);
+  }
+}
+
+function withSlotLock(slotId, profileDir, fn, { trackPending = true } = {}) {
+  if (trackPending) {
+    slotPendingCounts.set(slotId, (slotPendingCounts.get(slotId) || 0) + 1);
+  }
   const prev = slotQueues.get(slotId) || Promise.resolve();
   const next = prev
     .catch(() => {})
@@ -78,30 +279,68 @@ function withSlotLock(slotId, profileDir, fn) {
       }
     })
     .finally(() => {
-      const left = Math.max(0, (slotPendingCounts.get(slotId) || 1) - 1);
-      slotPendingCounts.set(slotId, left);
+      if (trackPending) {
+        const left = Math.max(0, (slotPendingCounts.get(slotId) || 1) - 1);
+        slotPendingCounts.set(slotId, left);
+      }
     });
   slotQueues.set(slotId, next.catch(() => {}));
   return next;
 }
 
+export function getDispatchRuntimeStatus() {
+  const cfg = loadAccountsConfig();
+  const conc = getConcurrencyConfig();
+  const state = readDispatchState(cfg.profilesRoot);
+  const now = Date.now();
+  const videoReadyTs = Math.max(
+    state.lastVideoFinishedAt ? state.lastVideoFinishedAt + conc.min_video_gap_ms : 0,
+    state.lastVideoBusyAt ? state.lastVideoBusyAt + conc.busy_cooldown_ms : 0
+  );
+  const activeCooldowns = {};
+  for (const [k, until] of Object.entries(state.slotCooldowns || {})) {
+    if (Number(until) > now) {
+      activeCooldowns[k] = new Date(Number(until)).toISOString();
+    }
+  }
+  return {
+    concurrency: conc,
+    globalQueuedTasks,
+    videoQueuedTasks,
+    lastSlotId: state.lastSlotId,
+    lastTaskFinishedAt: state.lastTaskFinishedAt ? new Date(state.lastTaskFinishedAt).toISOString() : null,
+    lastVideoFinishedAt: state.lastVideoFinishedAt ? new Date(state.lastVideoFinishedAt).toISOString() : null,
+    lastVideoBusyAt: state.lastVideoBusyAt ? new Date(state.lastVideoBusyAt).toISOString() : null,
+    videoReadyAt: videoReadyTs > now ? new Date(videoReadyTs).toISOString() : null,
+    videoCooldownRemainingSec: videoReadyTs > now ? Number(((videoReadyTs - now) / 1000).toFixed(1)) : 0,
+    activeSlotCooldowns: activeCooldowns,
+  };
+}
+
 function getSlotStatusSnapshot(slotId) {
   const cfg = getSlotConfig(slotId);
+  const fullCfg = loadAccountsConfig();
+  const dispatchState = readDispatchState(fullCfg.profilesRoot);
   const entries = fs.existsSync(cfg.profileDir)
     ? fs.readdirSync(cfg.profileDir).filter((n) => n !== ".muse-slot.lock")
     : [];
   const profileHasData = fs.existsSync(path.join(cfg.profileDir, "Default")) || entries.length > 0;
   const runtime = slotState.get(slotId) || { busy: false, lastTaskAt: null, lastStatus: "idle", lastError: null };
   const queued = slotPendingCounts.get(slotId) || 0;
+  const cooldownTs = Number(dispatchState.slotCooldowns?.[slotId] || 0);
+  const inCooldown = cooldownTs > Date.now();
   return {
     slotId,
     label: cfg.label,
     email: cfg.email,
     role: cfg.role,
+    defaultMediaKind: cfg.default_media_kind || "any",
     proxy: cfg.proxy || "(system/default)",
     profileDir: cfg.profileDir,
     profileInitialized: profileHasData,
     queuedTasks: queued,
+    inCooldown,
+    cooldownUntil: inCooldown ? new Date(cooldownTs).toISOString() : null,
     ...runtime,
     busy: Boolean(runtime.busy || queued > 0),
   };
@@ -119,6 +358,10 @@ export function reserveLeastBusySlot(candidateIds) {
     throw new Error("No matching slots available.");
   }
   matching.sort((a, b) => {
+    if (a.inCooldown !== b.inCooldown) return a.inCooldown ? 1 : -1;
+    if (a.inCooldown && b.inCooldown) {
+      return String(a.cooldownUntil || "").localeCompare(String(b.cooldownUntil || ""));
+    }
     if (a.queuedTasks !== b.queuedTasks) return a.queuedTasks - b.queuedTasks;
     if (a.busy !== b.busy) return a.busy ? 1 : -1;
     return String(a.lastTaskAt || "").localeCompare(String(b.lastTaskAt || ""));
@@ -186,14 +429,111 @@ async function detectPageGate(page, selectors) {
   return null;
 }
 
+/**
+ * Detect and resolve Muse Sentinel approval cards (e.g. "允许muse2使用来自联系人的文件?" -> 允许一次 / 此任务内允许 / 拒绝)
+ * so pending approval prompts never leave outgoing messages stuck at "未确认送达".
+ * Requires BOTH an allow-type and deny-type button visible inside the main chat region to prevent false clicks.
+ */
+async function resolvePermissionPrompts(page, selectors, policy = "deny", maxPrompts = 3) {
+  const permButtons = selectors.permission_buttons || {};
+  const allowOnceSels = permButtons.allow_once || ["button:has-text('允许一次')", "button:has-text('Allow once')"];
+  const allowTaskSels = permButtons.allow_task || ["button:has-text('此任务内允许')", "button:has-text('Allow for this task')"];
+  const denySels = permButtons.deny || ["button:has-text('拒绝')", "button:has-text('Deny')", "button:has-text('Reject')"];
+
+  const findMainChatButton = async (selList) => {
+    const vw = await page.evaluate(() => window.innerWidth || 1280).catch(() => 1280);
+    for (const sel of selList) {
+      const locs = page.locator(sel);
+      const count = await locs.count().catch(() => 0);
+      for (let i = count - 1; i >= 0; i -= 1) {
+        const loc = locs.nth(i);
+        try {
+          if (!(await loc.isVisible())) continue;
+          const box = await loc.boundingBox();
+          if (!box || box.width === 0 || box.height === 0) continue;
+          if (box.x < 80 || box.x > vw * 0.68) continue;
+          const text = (await loc.innerText().catch(() => "")).trim();
+          return { locator: loc, selector: sel, text };
+        } catch {
+          // try next
+        }
+      }
+    }
+    return null;
+  };
+
+  const resolved = [];
+  for (let round = 0; round < maxPrompts; round += 1) {
+    const allowOnceBtn = await findMainChatButton(allowOnceSels);
+    const allowTaskBtn = await findMainChatButton(allowTaskSels);
+    const denyBtn = await findMainChatButton(denySels);
+
+    // Must observe an actual approval card pair (allow + deny) to guarantee zero accidental clicks
+    if (!denyBtn || (!allowOnceBtn && !allowTaskBtn)) {
+      break;
+    }
+
+    const cardSnippet = await page
+      .evaluate(() => {
+        const body = document.body?.innerText || "";
+        const m = body.match(/(允许[^\n?？]{1,60}[?？]|Allow[^\n?]{1,80}\?|wants to receive[^\n]{0,80})/i);
+        return m ? m[0].trim() : "Muse Sentinel approval prompt";
+      })
+      .catch(() => "Muse Sentinel approval prompt");
+
+    if (policy === "manual") {
+      return { blockedManual: true, cardSnippet, resolved };
+    }
+
+    let chosen = denyBtn;
+    let action = "deny";
+    if (policy === "allow_task") {
+      chosen = allowTaskBtn || allowOnceBtn || denyBtn;
+      action = allowTaskBtn ? "allow_task" : allowOnceBtn ? "allow_once" : "deny";
+    } else if (policy === "allow_once") {
+      chosen = allowOnceBtn || allowTaskBtn || denyBtn;
+      action = allowOnceBtn ? "allow_once" : allowTaskBtn ? "allow_task" : "deny";
+    }
+
+    await chosen.locator.scrollIntoViewIfNeeded().catch(() => {});
+    await chosen.locator.click({ force: true });
+    await page.waitForTimeout(1500);
+    resolved.push({
+      policy,
+      action,
+      buttonText: chosen.text || chosen.selector,
+      prompt: cardSnippet,
+      at: new Date().toISOString(),
+    });
+  }
+
+  return { blockedManual: false, cardSnippet: null, resolved };
+}
+
 async function snapshotDomMedia(page) {
   return page.evaluate(() => {
+    const vw = window.innerWidth || 1280;
+    const isInMainChat = (el) => {
+      const r = el.getBoundingClientRect();
+      // Exclude left nav rail (x < 90) and right agent sidebar (x > 64% viewport)
+      if (r.width === 0 || r.height === 0) return false;
+      if (r.left < 90) return false;
+      if (r.left > vw * 0.64) return false;
+      return true;
+    };
     const items = [];
     for (const v of document.querySelectorAll("video")) {
+      if (!isInMainChat(v)) continue;
       const src = v.currentSrc || v.src || v.querySelector("source")?.src || "";
-      if (src) items.push({ kind: "video", url: src });
+      const w = v.videoWidth || 0;
+      const h = v.videoHeight || 0;
+      const dur = Number.isFinite(v.duration) ? v.duration : 0;
+      // Exclude small square mascot avatar loops (480x480, ~4.95s)
+      if (w === 480 && h === 480) continue;
+      if (src) items.push({ kind: "video", url: src, width: w, height: h, duration: dur });
     }
     for (const img of document.querySelectorAll("img")) {
+      if (!isInMainChat(img)) continue;
       const src = img.currentSrc || img.src || "";
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
@@ -202,6 +542,7 @@ async function snapshotDomMedia(page) {
       }
     }
     for (const a of document.querySelectorAll("a[download], a[href*='.mp4'], a[href*='.png'], a[href*='.jpg'], a[href*='.webp']")) {
+      if (!isInMainChat(a)) continue;
       const href = a.href || "";
       if (href) {
         const kind = href.includes(".mp4") ? "video" : "image";
@@ -212,20 +553,50 @@ async function snapshotDomMedia(page) {
   }).catch(() => []);
 }
 
-async function readLatestAssistantText(page, selectors) {
+async function readLatestAssistantText(page, selectors, sentPromptSnippet = "") {
   for (const sel of selectors.assistant_message_blocks) {
     try {
       const locs = page.locator(sel);
       const count = await locs.count();
       if (count > 0) {
         const txt = (await locs.nth(count - 1).innerText()).trim();
-        if (txt) return txt;
+        if (txt && (!sentPromptSnippet || !txt.includes(sentPromptSnippet))) return txt;
       }
     } catch {
       // try next
     }
   }
-  return "";
+  // Fallback for Muse custom DOM bubbles inside the main chat column (excludes left rail & right sidebar)
+  return page
+    .evaluate((snippet) => {
+      const vw = window.innerWidth || 1280;
+      const candidates = [];
+      for (const el of document.querySelectorAll("div, p, span")) {
+        if (el.children.length > 3) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 24 || r.height < 14) continue;
+        if (r.left < 90 || r.left > vw * 0.62) continue;
+        if (r.bottom > (window.innerHeight || 900) - 70) continue; // exclude composer bar
+        const txt = (el.innerText || "").trim();
+        if (!txt || txt.length < 2) continue;
+        if (snippet && txt.includes(snippet)) continue;
+        if (
+          /^(聊天|邀请|消息|今天|昨天|已连接|需要批准|正在预热|正在连接|正在生成|正在思考|未确认送达|允许一次|此任务内允许|拒绝|Allow once|Allow for this task|Deny|Reject|\d{1,2}:\d{2})$/i.test(
+            txt
+          )
+        ) {
+          continue;
+        }
+        candidates.push({ top: r.top, left: r.left, txt });
+      }
+      if (candidates.length === 0) return "";
+      candidates.sort((a, b) => a.top - b.top);
+      // Prefer left-aligned assistant bubbles near the bottom of the chat
+      const leftAligned = candidates.filter((c) => c.left < vw * 0.35);
+      const list = leftAligned.length > 0 ? leftAligned : candidates;
+      return list[list.length - 1].txt;
+    }, sentPromptSnippet)
+    .catch(() => "");
 }
 
 async function isStillGenerating(page, selectors) {
@@ -343,12 +714,34 @@ export async function loginSlotInteractive(slotId) {
   });
 }
 
+async function waitForMuseConnected(page, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || "").slice(0, 5000);
+        if (/正在预热|Warming up|正在连接|Connecting\.\.\./i.test(text)) return "warming";
+        if (/需要批准|Approval required|已连接|Connected/i.test(text)) return "ready";
+        return "unknown";
+      })
+      .catch(() => "unknown");
+    if (state === "ready") {
+      await page.waitForTimeout(800);
+      return state;
+    }
+    await page.waitForTimeout(1000);
+  }
+  return "timeout";
+}
+
 /**
  * Verify whether a slot has an active, non-waitlisted session without sending any prompt.
+ * Also optionally auto-resolves pending Sentinel approval prompts according to slot permission policy.
  */
-export async function checkSlotSession(slotId, { visible = false } = {}) {
+export async function checkSlotSession(slotId, { visible = false, resolvePermissions = true, permissionPolicy } = {}) {
   const slotCfg = getSlotConfig(slotId);
   const selectors = loadSelectorsConfig();
+  const effectivePolicy = permissionPolicy || slotCfg.permissionPromptPolicy || "deny";
   return withSlotLock(slotId, slotCfg.profileDir, async () => {
     slotState.set(slotId, { busy: true, lastTaskAt: new Date().toISOString(), lastStatus: "checking", lastError: null });
     const context = await launchSlotContext(slotCfg, { visible });
@@ -356,22 +749,40 @@ export async function checkSlotSession(slotId, { visible = false } = {}) {
     try {
       const page = context.pages()[0] || (await context.newPage());
       await page.goto(slotCfg.baseUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-      await page.waitForTimeout(3500);
+      await waitForMuseConnected(page, 15000);
       const gate = await detectPageGate(page, selectors);
+      let permissionCheck = { blockedManual: false, cardSnippet: null, resolved: [] };
+      if (!gate && resolvePermissions) {
+        permissionCheck = await resolvePermissionPrompts(page, selectors, effectivePolicy);
+      }
       const composer = await findFirstVisible(page, selectors.composer_inputs, 4000);
+      const stillNeedsApproval = await page
+        .evaluate(() => /需要批准|Approval required/i.test((document.body?.innerText || "").slice(0, 4000)))
+        .catch(() => false);
       await page.screenshot({ path: screenshotPath, fullPage: false }).catch(() => {});
 
-      const ready = Boolean(composer && !gate);
+      const ready = Boolean(composer && !gate && !permissionCheck.blockedManual && !stillNeedsApproval);
       slotState.set(slotId, {
         busy: false,
         lastTaskAt: new Date().toISOString(),
-        lastStatus: ready ? "ready" : (gate?.blocked || "composer_not_found"),
-        lastError: gate?.message || null,
+        lastStatus: ready
+          ? "ready"
+          : permissionCheck.blockedManual || stillNeedsApproval
+            ? "approval_required"
+            : gate?.blocked || "composer_not_found",
+        lastError:
+          gate?.message ||
+          (permissionCheck.blockedManual || stillNeedsApproval
+            ? `Pending Muse permission prompt requires approval (${permissionCheck.cardSnippet || "需要批准"})`
+            : null),
       });
       return {
         slotId,
         email: slotCfg.email,
         ready,
+        stillNeedsApproval,
+        permissionPolicy: effectivePolicy,
+        resolvedPermissionPrompts: permissionCheck.resolved,
         url: page.url(),
         gate,
         composerSelector: composer?.selector || null,
@@ -396,12 +807,21 @@ export async function dispatchToSlot({
   expectMedia = "any", // "image" | "video" | "any" | "none"
   newChat = true,
   useSystemPrefix = true,
+  respectCooldown = true,
+  project = null,
+  mistakeTags = [],
+  injectMistakes = true,
+  maxMistakeRules = 6,
+  permissionPolicy,
   timeoutMs,
   visible = false,
 }) {
   const slotCfg = getSlotConfig(slotId);
   const selectors = loadSelectorsConfig();
   const effectiveTimeout = timeoutMs || slotCfg.timeout_ms || 300000;
+  const effectivePermissionPolicy = permissionPolicy || slotCfg.permissionPromptPolicy || "deny";
+  const isVideoTask =
+    expectMedia === "video" || (expectMedia === "any" && slotCfg.default_media_kind === "video");
   const absAttachments = attachments.map((p) => {
     const abs = path.resolve(p);
     if (!fs.existsSync(abs)) {
@@ -415,13 +835,35 @@ export async function dispatchToSlot({
     : path.join(slotCfg.logsRoot, "outputs", slotId);
   fs.mkdirSync(targetOutDir, { recursive: true });
   const safePrefix = sanitizeFileSegment(filePrefix || `${slotId}_${Date.now()}`, slotId);
-  const fullPrompt = useSystemPrefix && slotCfg.system_prefix
-    ? `${slotCfg.system_prefix}\n\n${prompt}`
-    : prompt;
 
-  return withSlotLock(slotId, slotCfg.profileDir, async () => {
-    const startedAt = Date.now();
-    slotState.set(slotId, { busy: true, lastTaskAt: new Date().toISOString(), lastStatus: "running", lastError: null });
+  let appliedMistakeIds = [];
+  let mistakeBlock = "";
+  if (injectMistakes && expectMedia !== "none") {
+    const mediaKind = isVideoTask ? "video" : expectMedia === "image" ? "image" : slotCfg.default_media_kind || "any";
+    const built = buildMuseMistakeBlock({
+      prompt,
+      mediaKind,
+      project,
+      tags: mistakeTags,
+      maxRules: maxMistakeRules,
+    });
+    mistakeBlock = built.blockText;
+    appliedMistakeIds = built.appliedIds;
+  }
+
+  const promptParts = [];
+  if (useSystemPrefix && slotCfg.system_prefix) promptParts.push(slotCfg.system_prefix);
+  if (mistakeBlock) promptParts.push(mistakeBlock);
+  promptParts.push(prompt);
+  const fullPrompt = promptParts.join("\n\n");
+
+  return withDispatchGate({ slotId, isVideoTask, respectCooldown }, async ({ waitedCooldownMs, serialMode }) =>
+    withSlotLock(
+      slotId,
+      slotCfg.profileDir,
+      async () => {
+        const startedAt = Date.now();
+        slotState.set(slotId, { busy: true, lastTaskAt: new Date().toISOString(), lastStatus: "running", lastError: null });
 
     const context = await launchSlotContext(slotCfg, { visible });
     const screenshotPath = path.join(slotCfg.logsRoot, `${safePrefix}_${Date.now()}_final.png`);
@@ -438,10 +880,10 @@ export async function dispatchToSlot({
           const ct = (headers["content-type"] || "").toLowerCase();
           const cl = Number(headers["content-length"] || 0);
           const url = res.url();
-          const isVideo = ct.startsWith("video/") || url.toLowerCase().includes(".mp4");
-          const isLargeImage = ct.startsWith("image/") && (cl === 0 || cl >= 25000);
+          const isVideo = (ct.startsWith("video/") || url.toLowerCase().includes(".mp4")) && (cl === 0 || cl >= 500000);
+          const isLargeImage = ct.startsWith("image/") && (cl === 0 || cl >= 45000);
           if (!isVideo && !isLargeImage) return;
-          if (/favicon|logo|avatar|icon|sprite/i.test(url)) return;
+          if (/favicon|logo|avatar|icon|sprite|mascot|idle|character_avatar/i.test(url)) return;
           capturedResponses.push({
             kind: isVideo ? "video" : "image",
             url,
@@ -455,12 +897,23 @@ export async function dispatchToSlot({
       });
 
       await page.goto(slotCfg.baseUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-      await page.waitForTimeout(3000);
+      await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
+      await waitForMuseConnected(page, 15000);
 
       const gate = await detectPageGate(page, selectors);
       if (gate) {
         await page.screenshot({ path: screenshotPath }).catch(() => {});
         throw new Error(`[${slotId}] ${gate.message} (screenshot: ${screenshotPath})`);
+      }
+
+      const resolvedPermissionPrompts = [];
+      const prePerm = await resolvePermissionPrompts(page, selectors, effectivePermissionPolicy);
+      resolvedPermissionPrompts.push(...prePerm.resolved);
+      if (prePerm.blockedManual) {
+        await page.screenshot({ path: screenshotPath }).catch(() => {});
+        throw new Error(
+          `[${slotId}] Blocked by Muse Sentinel permission prompt ("${prePerm.cardSnippet}") under manual policy. Screenshot: ${screenshotPath}`
+        );
       }
 
       if (newChat) {
@@ -505,8 +958,11 @@ export async function dispatchToSlot({
 
       // Baseline taken AFTER attachment preview upload settles and right BEFORE sending the prompt
       const baselineMediaUrls = new Set((await snapshotDomMedia(page)).map((m) => m.url));
+      const baselineDurationBadgeCount = await page.locator("text=/^0:\\d{2}$/").count().catch(() => 0);
       const baselineResponseCount = capturedResponses.length;
-      const baselineAssistantText = await readLatestAssistantText(page, selectors);
+      const sentPromptSnippet = fullPrompt.trim().slice(0, 36);
+      const baselineAssistantText = await readLatestAssistantText(page, selectors, sentPromptSnippet);
+      const baselineBodyLen = await page.evaluate(() => (document.body?.innerText || "").length).catch(() => 0);
 
       // Fill prompt
       const tagName = await composer.locator.evaluate((el) => el.tagName.toLowerCase());
@@ -532,13 +988,64 @@ export async function dispatchToSlot({
       let stableTicks = 0;
       let discoveredMedia = [];
       let completedNormally = false;
+      let serviceBusy = false;
 
       await page.waitForTimeout(4000);
 
       while (Date.now() < deadline) {
+        // Auto-resolve any Sentinel permission prompt that pops up mid-task
+        const midPerm = await resolvePermissionPrompts(page, selectors, effectivePermissionPolicy, 2);
+        if (midPerm.resolved.length > 0) {
+          resolvedPermissionPrompts.push(...midPerm.resolved);
+          await page.waitForTimeout(1500);
+          continue;
+        }
+        if (midPerm.blockedManual) {
+          await page.screenshot({ path: screenshotPath }).catch(() => {});
+          throw new Error(
+            `[${slotId}] Mid-task Muse permission prompt ("${midPerm.cardSnippet}") requires manual approval. Screenshot: ${screenshotPath}`
+          );
+        }
+
         const generating = await isStillGenerating(page, selectors);
+        // Fast-fail if Muse explicitly replies that video/image service is busy or message delivery is stuck
+        if (!generating) {
+          const tailText = await page
+            .evaluate((prevLen) => (document.body?.innerText || "").slice(Math.max(0, prevLen - 100)), baselineBodyLen)
+            .catch(() => "");
+          const deliveryStuck = /未确认送达|Message not delivered/i.test(tailText);
+          const mediaBusy =
+            expectMedia !== "none" &&
+            /视频(服务|模型).*繁忙|没生成出来|Failed to generate video|service busy|try again in a few minutes/i.test(tailText);
+          if (deliveryStuck || mediaBusy) {
+            const existingNewMedia = (await snapshotDomMedia(page)).filter((m) => !baselineMediaUrls.has(m.url));
+            const curBadgeCnt = await page.locator("text=/^0:\\d{2}$/").count().catch(() => 0);
+            if (existingNewMedia.length === 0 && curBadgeCnt <= baselineDurationBadgeCount) {
+              serviceBusy = true;
+              break;
+            }
+          }
+        }
+        // When expecting video, if a new 0:XX video card badge appeared in chat, click it so Muse hydrates the <video blob:...> stream
+        if (expectMedia === "video" || expectMedia === "any") {
+          const curBadges = page.locator("text=/^0:\\d{2}$/");
+          const badgeCount = await curBadges.count().catch(() => 0);
+          if (badgeCount > baselineDurationBadgeCount) {
+            const existingNewVids = (await snapshotDomMedia(page)).filter(
+              (m) => m.kind === "video" && !baselineMediaUrls.has(m.url)
+            );
+            if (existingNewVids.length === 0) {
+              await curBadges.last().scrollIntoViewIfNeeded().catch(() => {});
+              await curBadges.last().click({ force: true }).catch(() => {});
+              await page.waitForTimeout(2500);
+            }
+          }
+        }
         const domMedia = (await snapshotDomMedia(page)).filter((m) => !baselineMediaUrls.has(m.url));
-        const netMedia = capturedResponses.slice(baselineResponseCount);
+        // Only trust network responses for large videos (>=500KB) or non-UI images when DOM also hasn't missed them
+        const netMedia = capturedResponses
+          .slice(baselineResponseCount)
+          .filter((m) => (m.kind === "video" ? m.contentLength === 0 || m.contentLength >= 500000 : false));
 
         const combinedMap = new Map();
         for (const item of [...domMedia, ...netMedia]) {
@@ -548,7 +1055,7 @@ export async function dispatchToSlot({
         }
         discoveredMedia = Array.from(combinedMap.values());
 
-        const currentText = await readLatestAssistantText(page, selectors);
+        const currentText = await readLatestAssistantText(page, selectors, sentPromptSnippet);
         const textChanged = currentText && currentText !== baselineAssistantText;
         const hasExpectedMedia =
           expectMedia === "none"
@@ -588,11 +1095,13 @@ export async function dispatchToSlot({
       const savedFiles = [];
       const downloadWarnings = [];
       const prioritized =
-        expectMedia === "video"
-          ? [...discoveredMedia.filter((m) => m.kind === "video"), ...discoveredMedia.filter((m) => m.kind !== "video")]
-          : expectMedia === "image"
-            ? [...discoveredMedia.filter((m) => m.kind === "image"), ...discoveredMedia.filter((m) => m.kind !== "image")]
-            : discoveredMedia;
+        expectMedia === "none"
+          ? []
+          : expectMedia === "video"
+            ? [...discoveredMedia.filter((m) => m.kind === "video"), ...discoveredMedia.filter((m) => m.kind !== "video")]
+            : expectMedia === "image"
+              ? [...discoveredMedia.filter((m) => m.kind === "image"), ...discoveredMedia.filter((m) => m.kind !== "image")]
+              : discoveredMedia;
 
       let idx = 1;
       for (const item of prioritized) {
@@ -605,7 +1114,8 @@ export async function dispatchToSlot({
             `${safePrefix}_${String(idx).padStart(2, "0")}`,
             item.kind
           );
-          if (saved.bytes >= 4096) {
+          const minBytes = saved.kind === "video" ? 450000 : 12000;
+          if (saved.bytes >= minBytes) {
             savedFiles.push(saved);
             idx += 1;
           } else {
@@ -616,19 +1126,29 @@ export async function dispatchToSlot({
         }
       }
 
-      const timedOut = !completedNormally && Date.now() >= deadline;
+      const timedOut = !completedNormally && !serviceBusy && Date.now() >= deadline;
       const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(1));
       slotState.set(slotId, {
         busy: false,
         lastTaskAt: new Date().toISOString(),
-        lastStatus: timedOut ? "timeout" : "ok",
-        lastError: timedOut ? `Timed out after ${effectiveTimeout}ms waiting for expected media (${expectMedia})` : null,
+        lastStatus: serviceBusy ? "service_busy" : timedOut ? "timeout" : "ok",
+        lastError: serviceBusy
+          ? "Upstream Muse media service reported busy; retry later or switch slot."
+          : timedOut
+            ? `Timed out after ${effectiveTimeout}ms waiting for expected media (${expectMedia})`
+            : null,
       });
 
       return {
         slotId,
         email: slotCfg.email,
         role: slotCfg.role,
+        isVideoTask,
+        serialMode,
+        waitedCooldownMs,
+        appliedMistakeIds,
+        resolvedPermissionPrompts,
+        serviceBusy,
         timedOut,
         elapsedSec,
         assistantText: latestText,
@@ -648,5 +1168,65 @@ export async function dispatchToSlot({
     } finally {
       await context.close().catch(() => {});
     }
+      },
+      { trackPending: false }
+    )
+  );
+}
+
+/**
+ * Push unsynced mistake-book rules directly into a Muse slot's persistent chat memory (text-only, no media generation).
+ */
+export async function syncMistakesToMuseSlot({
+  slotId,
+  project = null,
+  forceAll = false,
+  visible = false,
+  timeoutMs = 120000,
+}) {
+  const slotCfg = getSlotConfig(slotId);
+  const mediaFilter = slotCfg.default_media_kind === "image" || slotCfg.default_media_kind === "video"
+    ? slotCfg.default_media_kind
+    : null;
+  const allEntries = listMistakes({ project, includeGlobal: true, mediaKind: mediaFilter, activeOnly: true });
+  const pending = forceAll
+    ? allEntries
+    : allEntries.filter((e) => !e.synced_slots || !e.synced_slots[slotId]);
+
+  if (pending.length === 0) {
+    return {
+      slotId,
+      syncedCount: 0,
+      alreadyUpToDate: true,
+      syncedIds: [],
+    };
+  }
+
+  const memoryPrompt = buildMuseMemorySyncPrompt(pending);
+  const res = await dispatchToSlot({
+    slotId,
+    prompt: memoryPrompt,
+    expectMedia: "none",
+    newChat: false,
+    useSystemPrefix: false,
+    injectMistakes: false,
+    respectCooldown: true,
+    visible,
+    timeoutMs,
   });
+
+  const ids = pending.map((e) => e.id);
+  if (!res.timedOut && !res.serviceBusy) {
+    markMistakesSyncedForSlot(slotId, ids, { project });
+  }
+
+  return {
+    slotId,
+    syncedCount: !res.timedOut && !res.serviceBusy ? ids.length : 0,
+    syncedIds: ids,
+    alreadyUpToDate: false,
+    assistantText: res.assistantText,
+    timedOut: res.timedOut,
+    screenshotPath: res.screenshotPath,
+  };
 }

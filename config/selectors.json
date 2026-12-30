@@ -1,25 +1,27 @@
 {
   "schema_version": 1,
-  "comment": "Adaptive selector list for https://muse.ai/. Update here if Meta changes DOM attributes.",
+  "comment": "Adaptive selector list for https://muse.ai/ (supports both English and Chinese UI).",
   "new_chat_buttons": [
     "button[aria-label*='New chat' i]",
-    "button[aria-label*='New' i]",
-    "a[href='/']",
-    "button:has-text('New chat')"
+    "button[aria-label*='新聊天' i]",
+    "button[aria-label*='新建' i]",
+    "button:has-text('New chat')",
+    "button:has-text('新聊天')"
   ],
   "composer_inputs": [
     "textarea[placeholder*='Message' i]",
+    "textarea[placeholder*='消息' i]",
     "textarea[aria-label*='Message' i]",
+    "textarea[aria-label*='消息' i]",
     "[contenteditable='true'][role='textbox']",
-    "div[contenteditable='true'][aria-label*='Message' i]",
     "div[contenteditable='true']",
     "textarea"
   ],
   "send_buttons": [
     "button[aria-label*='Send' i]",
+    "button[aria-label*='发送' i]",
     "button[type='submit']",
-    "button[data-testid*='send' i]",
-    "button:has(svg[aria-label*='Send' i])"
+    "button[data-testid*='send' i]"
   ],
   "file_inputs": [
     "input[type='file']"
@@ -28,10 +30,14 @@
     "button[aria-label*='Attach' i]",
     "button[aria-label*='Upload' i]",
     "button[aria-label*='Add' i]",
+    "button[aria-label*='添加' i]",
+    "button[aria-label*='上传' i]",
+    "button[aria-label*='附件' i]",
     "button:has-text('+')"
   ],
   "stop_or_generating_indicators": [
     "button[aria-label*='Stop' i]",
+    "button[aria-label*='停止' i]",
     "[data-testid*='generating' i]",
     "[aria-busy='true']"
   ],
@@ -43,6 +49,7 @@
   ],
   "login_wall_markers": [
     "Log in or create an account",
+    "登录或创建账户",
     "Enter your code to sign up",
     "Continue with your Meta Account"
   ],
@@ -51,5 +58,33 @@
     "You're on the waitlist",
     "Muse isn’t available in your country",
     "Muse isn't available in your country"
-  ]
+  ],
+  "permission_prompt_markers": [
+    "需要批准",
+    "Approval required",
+    "wants to receive files",
+    "来自联系人的文件",
+    "允许一次",
+    "Allow once"
+  ],
+  "permission_buttons": {
+    "allow_task": [
+      "button:has-text('此任务内允许')",
+      "button:has-text('Allow for this task')",
+      "button:has-text('始终允许')",
+      "button:has-text('Always allow')"
+    ],
+    "allow_once": [
+      "button:has-text('允许一次')",
+      "button:has-text('Allow once')",
+      "button:has-text('允许')",
+      "button:has-text('Allow')"
+    ],
+    "deny": [
+      "button:has-text('拒绝')",
+      "button:has-text('Deny')",
+      "button:has-text('Reject')",
+      "button:has-text('Decline')"
+    ]
+  }
 }

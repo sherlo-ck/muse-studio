@@ -11,6 +11,12 @@ export const SELECTORS_CONFIG_PATH = path.join(STUDIO_ROOT, "config", "selectors
 const SLOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const RESERVED_KEYS = new Set(["__proto__", "prototype", "constructor", "toString", "valueOf"]);
 const ALLOWED_PROXY_RE = /^(https?|socks5h?):\/\/[^\s]+$/i;
+const ALLOWED_PERMISSION_POLICIES = new Set(["deny", "allow_once", "allow_task", "manual"]);
+
+export function normalizePermissionPolicy(policy, fallback = "deny") {
+  const val = String(policy || "").trim().toLowerCase();
+  return ALLOWED_PERMISSION_POLICIES.has(val) ? val : fallback;
+}
 
 export function assertValidSlotId(slotId) {
   if (typeof slotId !== "string" || !SLOT_ID_RE.test(slotId) || RESERVED_KEYS.has(slotId)) {
@@ -63,6 +69,30 @@ export function expandHome(targetPath) {
   return path.resolve(targetPath);
 }
 
+export const DEFAULT_CONCURRENCY = {
+  global_serial: true,
+  video_serial: true,
+  min_task_gap_ms: 5000,
+  min_video_gap_ms: 20000,
+  busy_cooldown_ms: 60000,
+};
+
+export function normalizeConcurrencyConfig(rawConcurrency = {}) {
+  const toNonNegInt = (val, fallback) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : fallback;
+  };
+  return {
+    global_serial:
+      rawConcurrency.global_serial === undefined ? DEFAULT_CONCURRENCY.global_serial : Boolean(rawConcurrency.global_serial),
+    video_serial:
+      rawConcurrency.video_serial === undefined ? DEFAULT_CONCURRENCY.video_serial : Boolean(rawConcurrency.video_serial),
+    min_task_gap_ms: toNonNegInt(rawConcurrency.min_task_gap_ms, DEFAULT_CONCURRENCY.min_task_gap_ms),
+    min_video_gap_ms: toNonNegInt(rawConcurrency.min_video_gap_ms, DEFAULT_CONCURRENCY.min_video_gap_ms),
+    busy_cooldown_ms: toNonNegInt(rawConcurrency.busy_cooldown_ms, DEFAULT_CONCURRENCY.busy_cooldown_ms),
+  };
+}
+
 export function loadAccountsConfig() {
   const raw = JSON.parse(fs.readFileSync(ACCOUNTS_CONFIG_PATH, "utf8"));
   const projectsRoot = expandHome(process.env.MUSE_STUDIO_PROJECTS_ROOT || raw.projects_root || "~/.muse-studio/projects");
@@ -75,10 +105,22 @@ export function loadAccountsConfig() {
 
   return {
     ...raw,
+    concurrency: normalizeConcurrencyConfig(raw.concurrency),
     projectsRoot,
     profilesRoot,
     logsRoot,
   };
+}
+
+export function getConcurrencyConfig() {
+  return loadAccountsConfig().concurrency;
+}
+
+export function updateConcurrencyConfig(patch) {
+  const raw = JSON.parse(fs.readFileSync(ACCOUNTS_CONFIG_PATH, "utf8"));
+  raw.concurrency = normalizeConcurrencyConfig({ ...(raw.concurrency || {}), ...(patch || {}) });
+  writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
+  return raw.concurrency;
 }
 
 export function loadSelectorsConfig() {
@@ -108,6 +150,7 @@ export function getSlotConfig(slotId) {
     baseUrl: cfg.base_url,
     chromeChannel: cfg.chrome_channel || "chrome",
     defaultHeadless: process.env.MUSE_VISIBLE === "1" ? false : Boolean(cfg.default_headless),
+    permissionPromptPolicy: normalizePermissionPolicy(slot.permission_prompt_policy || cfg.permission_prompt_policy, "deny"),
     profileDir,
     proxy: effectiveProxy,
     logsRoot: cfg.logsRoot,
@@ -124,6 +167,9 @@ export function updateSlotConfig(slotId, patch) {
   const safePatch = { ...patch };
   if (safePatch.proxy !== undefined) {
     safePatch.proxy = assertValidProxy(safePatch.proxy);
+  }
+  if (safePatch.permission_prompt_policy !== undefined) {
+    safePatch.permission_prompt_policy = normalizePermissionPolicy(safePatch.permission_prompt_policy, "deny");
   }
   raw.slots[slotId] = { ...raw.slots[slotId], ...safePatch };
   writeJsonAtomic(ACCOUNTS_CONFIG_PATH, raw);
@@ -167,4 +213,18 @@ export function findSlotsByRole(role) {
   return Object.entries(cfg.slots || {})
     .filter(([, s]) => s.role === role)
     .map(([id]) => id);
+}
+
+export function findPrimarySlotForRole(role, fallbackSlot = null) {
+  const matches = findSlotsByRole(role);
+  if (matches.length > 0) return matches[0];
+  if (fallbackSlot) {
+    const cfg = loadAccountsConfig();
+    if (hasOwn(cfg.slots, fallbackSlot)) return fallbackSlot;
+  }
+  const all = listSlotIds();
+  if (all.length === 0) {
+    throw new Error("No Muse slots configured in config/accounts.json.");
+  }
+  return all[0];
 }

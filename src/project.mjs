@@ -3,6 +3,18 @@ import path from "node:path";
 import { loadAccountsConfig, writeJsonAtomic } from "./config.mjs";
 
 const fileMutationQueues = new Map();
+const RESERVED_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor", "toString", "valueOf"]);
+
+function sanitizeStringMap(obj) {
+  if (!obj || typeof obj !== "object") return undefined;
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!RESERVED_OBJ_KEYS.has(k)) {
+      clean[k] = String(v ?? "");
+    }
+  }
+  return clean;
+}
 
 /**
  * Serialize read-modify-write mutations per JSON file so parallel slots never clobber each other.
@@ -38,7 +50,7 @@ export function resolveProjectDir(projectNameOrPath) {
   return path.join(projectsRoot, sanitizeProjectSlug(projectNameOrPath));
 }
 
-export function initProject({ name, title, aspectRatio = "9:16", targetFps = 30, synopsis = "" }) {
+export function initProject({ name, title, aspectRatio = "9:16", targetFps = 24, synopsis = "" }) {
   const projectDir = resolveProjectDir(name);
   const dirs = [
     projectDir,
@@ -140,33 +152,100 @@ export async function upsertCharacterBible(projectNameOrPath, { styleGuardrails,
   });
 }
 
-export function readShotManifest(projectNameOrPath) {
-  const projectDir = resolveProjectDir(projectNameOrPath);
-  const manifestPath = path.join(projectDir, "shot-manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`shot-manifest.json not found in ${projectDir}. Run studio_init_project first.`);
-  }
-  return JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+export function normalizeEpisodeNumber(episode) {
+  const n = Number(episode);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.floor(n);
 }
 
-export async function upsertShots(projectNameOrPath, { aspectRatio, targetFps, shots = [], finalOutput }) {
+export function formatEpisodeTag(episode = 1) {
+  return `ep${String(normalizeEpisodeNumber(episode)).padStart(2, "0")}`;
+}
+
+export function resolveEpisodePaths(projectNameOrPath, episode = 1) {
   const projectDir = resolveProjectDir(projectNameOrPath);
-  const manifestPath = path.join(projectDir, "shot-manifest.json");
+  const epNum = normalizeEpisodeNumber(episode);
+  const epTag = formatEpisodeTag(epNum);
+  if (epNum === 1) {
+    return {
+      projectDir,
+      episodeNumber: 1,
+      episodeTag: epTag,
+      manifestPath: path.join(projectDir, "shot-manifest.json"),
+      clipsDir: path.join(projectDir, "assets", "clips"),
+      framesDir: path.join(projectDir, "assets", "frames"),
+      editsDir: path.join(projectDir, "assets", "edits"),
+      finalDir: path.join(projectDir, "assets", "final"),
+    };
+  }
+  const epAssetsBase = path.join(projectDir, "assets", epTag);
+  return {
+    projectDir,
+    episodeNumber: epNum,
+    episodeTag: epTag,
+    manifestPath: path.join(projectDir, "episodes", epTag, "shot-manifest.json"),
+    clipsDir: path.join(epAssetsBase, "clips"),
+    framesDir: path.join(epAssetsBase, "frames"),
+    editsDir: path.join(epAssetsBase, "edits"),
+    finalDir: path.join(epAssetsBase, "final"),
+  };
+}
 
-  return withFileLock(manifestPath, () => {
-    const manifest = readShotManifest(projectDir);
+export function ensureEpisodeDirs(projectNameOrPath, episode = 1) {
+  const paths = resolveEpisodePaths(projectNameOrPath, episode);
+  for (const d of [
+    path.dirname(paths.manifestPath),
+    paths.clipsDir,
+    paths.framesDir,
+    paths.editsDir,
+    paths.finalDir,
+  ]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  return paths;
+}
 
+export function readShotManifest(projectNameOrPath, episode = 1) {
+  const paths = resolveEpisodePaths(projectNameOrPath, episode);
+  if (!fs.existsSync(paths.manifestPath)) {
+    if (paths.episodeNumber === 1) {
+      throw new Error(`shot-manifest.json not found in ${paths.projectDir}. Run studio_init_project first.`);
+    }
+    const baseManifest = fs.existsSync(path.join(paths.projectDir, "shot-manifest.json"))
+      ? JSON.parse(fs.readFileSync(path.join(paths.projectDir, "shot-manifest.json"), "utf8"))
+      : {};
+    return {
+      schema_version: 1,
+      project_name: baseManifest.project_name || path.basename(paths.projectDir),
+      title: `${baseManifest.title || path.basename(paths.projectDir)} (${paths.episodeTag})`,
+      episode_number: paths.episodeNumber,
+      aspect_ratio: baseManifest.aspect_ratio || "9:16",
+      target_fps: baseManifest.target_fps || 24,
+      shots: [],
+      final_outputs: [],
+      updated_at: new Date().toISOString(),
+    };
+  }
+  return JSON.parse(fs.readFileSync(paths.manifestPath, "utf8"));
+}
+
+export async function upsertShots(projectNameOrPath, { episode = 1, title, aspectRatio, targetFps, shots = [], finalOutput }) {
+  const paths = ensureEpisodeDirs(projectNameOrPath, episode);
+
+  return withFileLock(paths.manifestPath, () => {
+    const manifest = readShotManifest(paths.projectDir, paths.episodeNumber);
+    manifest.episode_number = paths.episodeNumber;
+    if (title) manifest.title = title;
     if (aspectRatio) manifest.aspect_ratio = aspectRatio;
     if (targetFps) manifest.target_fps = targetFps;
 
     for (const shot of shots) {
       if (!shot || !shot.shot_id) continue;
       const idx = manifest.shots.findIndex((s) => s.shot_id === shot.shot_id);
-      // Strip undefined fields so partial updates never wipe existing properties
       const definedFields = Object.fromEntries(Object.entries(shot).filter(([, v]) => v !== undefined));
       const merged = {
         status: "pending",
-        assigned_slot: "muse2",
+        assigned_slot: "muse1",
         duration_sec: 12,
         ...(idx >= 0 ? manifest.shots[idx] : {}),
         ...definedFields,
@@ -179,7 +258,6 @@ export async function upsertShots(projectNameOrPath, { aspectRatio, targetFps, s
       }
     }
 
-    // Keep shots ordered by order_index (if set) then shot_id
     manifest.shots.sort((a, b) => {
       const ao = typeof a.order_index === "number" ? a.order_index : Number.MAX_SAFE_INTEGER;
       const bo = typeof b.order_index === "number" ? b.order_index : Number.MAX_SAFE_INTEGER;
@@ -188,6 +266,7 @@ export async function upsertShots(projectNameOrPath, { aspectRatio, targetFps, s
     });
 
     if (finalOutput) {
+      manifest.final_outputs = manifest.final_outputs || [];
       manifest.final_outputs.push({
         path: finalOutput,
         created_at: new Date().toISOString(),
@@ -195,9 +274,132 @@ export async function upsertShots(projectNameOrPath, { aspectRatio, targetFps, s
     }
 
     manifest.updated_at = new Date().toISOString();
-    writeJsonAtomic(manifestPath, manifest);
-    return { projectDir, manifestPath, manifest };
+    writeJsonAtomic(paths.manifestPath, manifest);
+    return {
+      projectDir: paths.projectDir,
+      episodeNumber: paths.episodeNumber,
+      episodeTag: paths.episodeTag,
+      manifestPath: paths.manifestPath,
+      manifest,
+    };
   });
+}
+
+export function getSeriesMemoryPath(projectNameOrPath) {
+  return path.join(resolveProjectDir(projectNameOrPath), "series-memory.json");
+}
+
+export function readSeriesMemory(projectNameOrPath) {
+  const projectDir = resolveProjectDir(projectNameOrPath);
+  const memPath = getSeriesMemoryPath(projectDir);
+  if (fs.existsSync(memPath)) {
+    return JSON.parse(fs.readFileSync(memPath, "utf8"));
+  }
+  const bible = fs.existsSync(path.join(projectDir, "character-bible.json"))
+    ? readCharacterBible(projectDir)
+    : {};
+  return {
+    schema_version: 1,
+    project_name: bible.project_name || path.basename(projectDir),
+    title: bible.title || path.basename(projectDir),
+    style_guardrails: bible.style_guardrails || "",
+    current_episode: 1,
+    episodes: [],
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export async function upsertSeriesEpisodeHandoff(projectNameOrPath, episodePatch) {
+  const projectDir = resolveProjectDir(projectNameOrPath);
+  const memPath = getSeriesMemoryPath(projectDir);
+  return withFileLock(memPath, () => {
+    const mem = readSeriesMemory(projectDir);
+    const epNum = normalizeEpisodeNumber(episodePatch.episode_number || 1);
+    const epTag = formatEpisodeTag(epNum);
+    const epPaths = resolveEpisodePaths(projectDir, epNum);
+    const cleanPatch = Object.fromEntries(Object.entries(episodePatch || {}).filter(([, v]) => v !== undefined));
+    if (cleanPatch.character_states !== undefined) {
+      cleanPatch.character_states = sanitizeStringMap(cleanPatch.character_states);
+    }
+
+    const idx = (mem.episodes || []).findIndex((e) => Number(e.episode_number) === epNum);
+    const merged = {
+      episode_number: epNum,
+      episode_tag: epTag,
+      manifest_path: epPaths.manifestPath,
+      status: "in_progress",
+      ...(idx >= 0 ? mem.episodes[idx] : {}),
+      ...cleanPatch,
+      episode_number: epNum,
+      episode_tag: epTag,
+      updated_at: new Date().toISOString(),
+    };
+    if (idx >= 0) {
+      mem.episodes[idx] = merged;
+    } else {
+      mem.episodes.push(merged);
+    }
+    mem.episodes.sort((a, b) => Number(a.episode_number) - Number(b.episode_number));
+    mem.current_episode = Math.max(Number(mem.current_episode || 1), epNum);
+    mem.updated_at = new Date().toISOString();
+    writeJsonAtomic(memPath, mem);
+    return { projectDir, memoryPath: memPath, episode: merged, seriesMemory: mem };
+  });
+}
+
+/**
+ * Compact cross-session continuity packet so starting Episode N in a fresh chat costs minimal tokens
+ * while inheriting character lock images, previous episode ending frame, cliffhanger, and character states.
+ */
+export function buildSeriesResumePacket(projectNameOrPath) {
+  const projectDir = resolveProjectDir(projectNameOrPath);
+  const bible = readCharacterBible(projectDir);
+  const series = readSeriesMemory(projectDir);
+  const episodes = Array.isArray(series.episodes) ? series.episodes : [];
+  const lastEp = episodes.length > 0 ? episodes[episodes.length - 1] : null;
+  const nextEpisodeNumber = lastEp
+    ? lastEp.status === "completed" || lastEp.status === "approved"
+      ? Number(lastEp.episode_number) + 1
+      : Number(lastEp.episode_number)
+    : 1;
+
+  return {
+    projectDir,
+    projectName: bible.project_name || path.basename(projectDir),
+    title: bible.title || series.title,
+    synopsis: bible.synopsis || "",
+    style_guardrails: bible.style_guardrails || series.style_guardrails || "",
+    characters: (bible.characters || []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      appearance: c.appearance,
+      wardrobe: c.wardrobe,
+      voice_style: c.voice_style,
+      reference_images: (c.reference_images || []).filter((p) => fs.existsSync(p)),
+    })),
+    episodeHistory: episodes.map((e) => ({
+      episode_number: e.episode_number,
+      title: e.title,
+      status: e.status,
+      ending_summary: e.ending_summary || "",
+      cliffhanger: e.cliffhanger || "",
+      ending_frame_path: e.ending_frame_path && fs.existsSync(e.ending_frame_path) ? e.ending_frame_path : null,
+      final_video_path: e.final_video_path && fs.existsSync(e.final_video_path) ? e.final_video_path : null,
+      cover_path: e.cover_path && fs.existsSync(e.cover_path) ? e.cover_path : null,
+    })),
+    previousEpisodeHandoff: lastEp
+      ? {
+          episode_number: lastEp.episode_number,
+          title: lastEp.title || formatEpisodeTag(lastEp.episode_number),
+          ending_summary: lastEp.ending_summary || "",
+          cliffhanger: lastEp.cliffhanger || "",
+          character_states: lastEp.character_states || {},
+          ending_frame_path: lastEp.ending_frame_path && fs.existsSync(lastEp.ending_frame_path) ? lastEp.ending_frame_path : null,
+        }
+      : null,
+    nextEpisodeNumber,
+    nextEpisodeTag: formatEpisodeTag(nextEpisodeNumber),
+  };
 }
 
 export function listProjects() {
@@ -209,7 +411,8 @@ export function listProjects() {
     .map((e) => {
       const dir = path.join(projectsRoot, e.name);
       const manifestPath = path.join(dir, "shot-manifest.json");
-      let summary = { name: e.name, path: dir, shots: 0 };
+      const seriesPath = path.join(dir, "series-memory.json");
+      let summary = { name: e.name, path: dir, shots: 0, episodes: 1 };
       if (fs.existsSync(manifestPath)) {
         try {
           const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
@@ -222,10 +425,22 @@ export function listProjects() {
             completed_shots: Array.isArray(m.shots)
               ? m.shots.filter((s) => s.status === "done" || s.status === "approved").length
               : 0,
+            episodes: 1,
             updated_at: m.updated_at,
           };
         } catch {
           // ignore malformed file
+        }
+      }
+      if (fs.existsSync(seriesPath)) {
+        try {
+          const s = JSON.parse(fs.readFileSync(seriesPath, "utf8"));
+          if (Array.isArray(s.episodes) && s.episodes.length > 0) {
+            summary.episodes = s.episodes.length;
+            summary.current_episode = s.current_episode || s.episodes[s.episodes.length - 1].episode_number;
+          }
+        } catch {
+          // ignore
         }
       }
       return summary;

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { readShotManifest, resolveProjectDir, upsertShots } from "./project.mjs";
+import { formatEpisodeTag, readShotManifest, resolveEpisodePaths, resolveProjectDir, upsertShots } from "./project.mjs";
 import { buildSubtitlesFromManifest, burnSubtitlesToVideo, parseSrtFile } from "./subtitle-engine.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -92,16 +92,32 @@ export async function extractLastFrame(videoPath, outputImagePath) {
   throw new Error(`Failed to extract last frame to ${outPath}: ${lastErr?.message || "no frame written"}`);
 }
 
+function parseFrameRate(rawFps) {
+  if (!rawFps) return null;
+  if (typeof rawFps === "number" && Number.isFinite(rawFps) && rawFps > 0) return Math.round(rawFps);
+  const str = String(rawFps).trim();
+  if (str.includes("/")) {
+    const [num, den] = str.split("/").map(Number);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return Math.round(num / den);
+    }
+  }
+  const parsed = Number(str);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+}
+
 /**
  * Normalize, apply optional xfade transitions, optional BGM with sidechain ducking,
  * and optional styled CJK subtitle burn-in into one distribution-ready MP4.
  */
 export async function renderProject({
   project,
+  episode = 1,
   clipPaths,
   outputPath,
   aspectRatio,
   fps,
+  matchSourceFps = true,
   normalizeAudio = true,
   crf = 18,
   transition = "none",
@@ -120,14 +136,17 @@ export async function renderProject({
 
   let resolvedClips = [];
   let effectiveAspect = aspectRatio || "9:16";
-  let effectiveFps = fps || 30;
+  let effectiveFps = fps || null;
+  let manifestTargetFps = null;
   let projectDir = null;
+  let episodePaths = null;
 
   if (project) {
     projectDir = resolveProjectDir(project);
-    const manifest = readShotManifest(projectDir);
+    episodePaths = resolveEpisodePaths(projectDir, episode);
+    const manifest = readShotManifest(projectDir, episode);
     if (!aspectRatio && manifest.aspect_ratio) effectiveAspect = manifest.aspect_ratio;
-    if (!fps && manifest.target_fps) effectiveFps = manifest.target_fps;
+    if (manifest.target_fps) manifestTargetFps = manifest.target_fps;
 
     if (!clipPaths || clipPaths.length === 0) {
       resolvedClips = manifest.shots
@@ -150,6 +169,21 @@ export async function renderProject({
     }
   }
 
+  // Prefer native source FPS (typically 24fps from Muse Video 2) to avoid 24->30 frame duplication judder
+  if (!effectiveFps) {
+    if (matchSourceFps) {
+      const firstProbe = await probeMedia(resolvedClips[0]).catch(() => null);
+      const firstVideo = (firstProbe?.streams || []).find((s) => s.codec_type === "video");
+      const srcFps = parseFrameRate(firstVideo?.r_frame_rate || firstVideo?.avg_frame_rate);
+      if (srcFps && srcFps >= 12 && srcFps <= 60) {
+        effectiveFps = srcFps;
+      }
+    }
+    if (!effectiveFps) {
+      effectiveFps = manifestTargetFps || 24;
+    }
+  }
+
   const absBgm = bgmPath ? path.resolve(bgmPath) : null;
   if (absBgm && !fs.existsSync(absBgm)) {
     throw new Error(`BGM audio file not found: ${absBgm}`);
@@ -158,8 +192,8 @@ export async function renderProject({
   const dims = RESOLUTION_MAP[effectiveAspect] || RESOLUTION_MAP["9:16"];
   const targetOut = outputPath
     ? path.resolve(outputPath)
-    : projectDir
-      ? path.join(projectDir, "assets", "final", `final_${Date.now()}.mp4`)
+    : episodePaths
+      ? path.join(episodePaths.finalDir, `${formatEpisodeTag(episodePaths.episodeNumber)}_final_${Date.now()}.mp4`)
       : path.join(process.cwd(), `muse_final_${Date.now()}.mp4`);
   fs.mkdirSync(path.dirname(targetOut), { recursive: true });
 
@@ -173,7 +207,7 @@ export async function renderProject({
       const src = resolvedClips[i];
       const normPath = path.join(tmpDir, `clip_${String(i).padStart(3, "0")}.mp4`);
       const withAudio = await hasAudioStream(src);
-      const vf = `scale=${dims.width}:${dims.height}:flags=lanczos:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=${effectiveFps},setsar=1,settb=AVTB`;
+      const vf = `scale=${dims.width}:${dims.height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=${effectiveFps},setsar=1,settb=AVTB`;
 
       const args = ["-y", "-i", src];
       if (!withAudio) {
@@ -195,6 +229,9 @@ export async function renderProject({
         "-preset", "medium",
         "-crf", String(crf),
         "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709",
+        "-color_trc", "bt709",
+        "-color_primaries", "bt709",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ac", "2",
@@ -248,6 +285,9 @@ export async function renderProject({
         "-preset", "medium",
         "-crf", String(crf),
         "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709",
+        "-color_trc", "bt709",
+        "-color_primaries", "bt709",
         "-c:a", "aac",
         "-b:a", "192k",
         "-movflags", "+faststart",
@@ -308,6 +348,7 @@ export async function renderProject({
           cues = parseSrtFile(srtPath);
         } else if (projectDir) {
           cues = await buildSubtitlesFromManifest(projectDir, {
+            episode,
             transitionSec: effectiveTransitionSec,
             maxCharsPerLine: effectiveAspect === "9:16" ? 15 : 22,
           });
@@ -333,7 +374,7 @@ export async function renderProject({
     const durationSec = Number(probe?.format?.duration || 0);
 
     if (projectDir) {
-      await upsertShots(projectDir, { finalOutput: targetOut });
+      await upsertShots(projectDir, { episode, finalOutput: targetOut });
     }
 
     return {

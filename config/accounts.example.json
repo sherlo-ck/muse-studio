@@ -1,33 +1,41 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "base_url": "https://muse.ai/",
   "chrome_channel": "chrome",
   "default_headless": true,
   "default_proxy": "",
+  "permission_prompt_policy": "deny",
   "projects_root": "~/.muse-studio/projects",
   "profiles_root": "~/.muse-studio/profiles",
   "logs_root": "~/.muse-studio/logs",
+  "concurrency": {
+    "global_serial": true,
+    "video_serial": true,
+    "min_task_gap_ms": 5000,
+    "min_video_gap_ms": 20000,
+    "busy_cooldown_ms": 60000
+  },
   "slots": {
     "muse1": {
-      "label": "角色建模与美术定妆组",
+      "label": "主分镜视频产线 (主力号·严格串行)",
       "email": "account1@example.com",
-      "role": "character_modeling",
-      "proxy": "",
-      "timeout_ms": 240000,
-      "default_media_kind": "image",
-      "system_prefix": "Use Muse Image 2. Focus on strict character design consistency, clean anatomy, natural skin texture, zero unwanted text artifacts, and cinematic lighting. Output high-resolution visual assets suitable as reference images for downstream video generation."
-    },
-    "muse2": {
-      "label": "主分镜视频产线",
-      "email": "account2@example.com",
       "role": "video_generation",
       "proxy": "",
       "timeout_ms": 420000,
       "default_media_kind": "video",
       "system_prefix": "Use Muse Video 2. Follow the exact aspect ratio, duration, camera movement, and synchronized audio/dialogue specifications. Strictly preserve character appearance and wardrobe from the uploaded reference images."
     },
+    "muse2": {
+      "label": "角色建模与封面美术组 (纯生图)",
+      "email": "account2@example.com",
+      "role": "character_modeling",
+      "proxy": "",
+      "timeout_ms": 240000,
+      "default_media_kind": "image",
+      "system_prefix": "Use Muse Image 2. Focus on strict character design consistency, clean anatomy, natural skin texture, zero unwanted text artifacts, and cinematic lighting. Output high-resolution visual assets suitable as reference images for downstream video generation."
+    },
     "muse3": {
-      "label": "修片续写与成片质检组",
+      "label": "局部修片与串行备援组 (严禁并发)",
       "email": "account3@example.com",
       "role": "video_edit_and_extend",
       "proxy": "",

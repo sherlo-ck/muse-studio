@@ -1,7 +1,15 @@
 #!/usr/bin/env node
-import { addSlotConfig, listSlotIds, removeSlotConfig } from "./config.mjs";
+import { addSlotConfig, listSlotIds, removeSlotConfig, updateConcurrencyConfig } from "./config.mjs";
 import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
-import { checkSlotSession, dispatchToSlot, getAllSlotsStatus, loginSlotInteractive } from "./muse-driver.mjs";
+import {
+  checkSlotSession,
+  dispatchToSlot,
+  getAllSlotsStatus,
+  getDispatchRuntimeStatus,
+  loginSlotInteractive,
+  syncMistakesToMuseSlot,
+} from "./muse-driver.mjs";
+import { listMistakes } from "./mistake-book.mjs";
 import { initProject, listProjects } from "./project.mjs";
 import { buildSubtitlesFromManifest, burnSubtitlesToVideo, inspectClipContactSheet, parseSrtFile } from "./subtitle-engine.mjs";
 
@@ -12,6 +20,9 @@ function printHelp() {
 
 Usage:
   node src/cli.mjs status
+  node src/cli.mjs concurrency [--global-serial true|false] [--video-serial true|false] [--task-gap ms] [--video-gap ms] [--busy-cooldown ms]
+  node src/cli.mjs mistakes list [project]
+  node src/cli.mjs mistakes sync <slotId|all> [project] [--force] [--visible]
   node src/cli.mjs add-slot <slotId> <email> [role] [label] [--proxy url]
   node src/cli.mjs remove-slot <slotId>
   node src/cli.mjs login <slotId|all>
@@ -38,8 +49,60 @@ async function main() {
   }
 
   if (cmd === "status") {
-    console.log(JSON.stringify({ slots: getAllSlotsStatus(), projects: listProjects() }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          dispatch: getDispatchRuntimeStatus(),
+          slots: getAllSlotsStatus(),
+          projects: listProjects(),
+        },
+        null,
+        2
+      )
+    );
     return;
+  }
+
+  if (cmd === "concurrency") {
+    const patch = {};
+    const gs = parseFlag(args, "--global-serial");
+    const vs = parseFlag(args, "--video-serial");
+    const tg = parseFlag(args, "--task-gap");
+    const vg = parseFlag(args, "--video-gap");
+    const bc = parseFlag(args, "--busy-cooldown");
+    if (gs !== null) patch.global_serial = gs === "true" || gs === "1";
+    if (vs !== null) patch.video_serial = vs === "true" || vs === "1";
+    if (tg !== null) patch.min_task_gap_ms = Number(tg);
+    if (vg !== null) patch.min_video_gap_ms = Number(vg);
+    if (bc !== null) patch.busy_cooldown_ms = Number(bc);
+    const updated = Object.keys(patch).length > 0 ? updateConcurrencyConfig(patch) : getDispatchRuntimeStatus().concurrency;
+    console.log(JSON.stringify({ concurrency: updated, dispatch: getDispatchRuntimeStatus() }, null, 2));
+    return;
+  }
+
+  if (cmd === "mistakes") {
+    const sub = args[0] || "list";
+    if (sub === "list") {
+      const project = args[1] && !args[1].startsWith("--") ? args[1] : null;
+      const entries = listMistakes({ project, includeGlobal: true });
+      console.log(JSON.stringify({ count: entries.length, entries }, null, 2));
+      return;
+    }
+    if (sub === "sync") {
+      const target = args[1];
+      if (!target) throw new Error("Usage: mistakes sync <slotId|all> [project] [--force] [--visible]");
+      const project = args[2] && !args[2].startsWith("--") ? args[2] : null;
+      const forceAll = args.includes("--force");
+      const visible = args.includes("--visible");
+      const slots = target === "all" ? listSlotIds() : [target];
+      const results = [];
+      for (const s of slots) {
+        results.push(await syncMistakesToMuseSlot({ slotId: s, project, forceAll, visible }));
+      }
+      console.log(JSON.stringify(results, null, 2));
+      return;
+    }
+    throw new Error(`Unknown mistakes subcommand: ${sub}`);
   }
 
   if (cmd === "add-slot") {

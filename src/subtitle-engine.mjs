@@ -202,19 +202,70 @@ function splitDialogueSentences(text, maxChars = 16) {
 }
 
 /**
- * Build timed subtitle cues from shot-manifest.json dialogues using actual clip durations (accounting for xfade overlap).
+ * Infer approximate spoken-dialogue time window [startSec, endSec] from beat markers in prompt,
+ * e.g. "(8-12s) ... speaking ...: \"...\"" so subtitles do not appear during silent action beats.
  */
-export async function buildSubtitlesFromManifest(projectNameOrPath, { transitionSec = 0, maxCharsPerLine = 16 } = {}) {
+function inferDialogueWindowFromPrompt(prompt, dialogue, clipDuration) {
+  const text = String(prompt || "");
+  if (!text) return null;
+
+  const beatRe = /\(\s*(\d+(?:\.\d+)?)\s*[-–~to]+\s*(\d+(?:\.\d+)?)\s*s?\s*\)/gi;
+  const matches = [];
+  let m;
+  while ((m = beatRe.exec(text)) !== null) {
+    matches.push({
+      start: Number(m[1]),
+      end: Number(m[2]),
+      index: m.index,
+      len: m[0].length,
+    });
+  }
+  if (matches.length === 0) return null;
+
+  const dialogueProbe = String(dialogue || "").replace(/[，。！？、,.!?\s"“”]+/g, "").slice(0, 6);
+  for (let i = 0; i < matches.length; i += 1) {
+    const segStart = matches[i].index + matches[i].len;
+    const segEnd = i + 1 < matches.length ? matches[i + 1].index : text.length;
+    const segment = text.slice(segStart, segEnd);
+    const hasQuote = (dialogueProbe && segment.includes(dialogueProbe)) || /["“][^"”]{2,}["”]/.test(segment);
+    const hasSpeechVerb = /\b(speak|speaking|says|saying|whisper|whispering|murmur|murmurs|murmuring|shout|shouting|dialogue)\b|开口|说道|低语|念白|台词/i.test(
+      segment
+    );
+    if (hasQuote || hasSpeechVerb) {
+      const start = Math.max(0, Math.min(clipDuration - 0.5, matches[i].start));
+      const end = Math.max(start + 0.5, Math.min(clipDuration - 0.05, matches[i].end));
+      return { start, end };
+    }
+  }
+  return null;
+}
+
+/**
+ * Build timed subtitle cues from shot-manifest.json dialogues using actual clip durations (accounting for xfade overlap).
+ * Timing priority per shot:
+ * 1. Explicit `shot.dialogue_cues` (exact clip-relative [{ start, end, text }] verified against actual audio)
+ * 2. Explicit `shot.dialogue_start_sec` / `shot.dialogue_end_sec`
+ * 3. Beat-marker window inferred from `shot.prompt` (e.g. "(8-12s) ... speaking ...")
+ * 4. Full clip duration fallback
+ */
+export async function buildSubtitlesFromManifest(
+  projectNameOrPath,
+  { episode = 1, transitionSec = 0, maxCharsPerLine = 16, onlyExistingClips = true } = {}
+) {
   const projectDir = resolveProjectDir(projectNameOrPath);
-  const manifest = readShotManifest(projectDir);
+  const manifest = readShotManifest(projectDir, episode);
   const cues = [];
   let cursor = 0;
+  let processedClips = 0;
 
   for (let i = 0; i < manifest.shots.length; i += 1) {
     const shot = manifest.shots[i];
     const clipPath = shot.edited_clip_path || shot.clip_path;
+    const hasClip = Boolean(clipPath && fs.existsSync(clipPath));
+    if (onlyExistingClips && !hasClip) continue;
+
     let duration = Number(shot.duration_sec || 0);
-    if (clipPath && fs.existsSync(clipPath)) {
+    if (hasClip) {
       const probed = await probeVideoInfo(clipPath).catch(() => null);
       if (probed && probed.durationSec > 0) {
         duration = probed.durationSec;
@@ -222,26 +273,64 @@ export async function buildSubtitlesFromManifest(projectNameOrPath, { transition
     }
     if (duration <= 0) continue;
 
-    const effectiveStart = i === 0 ? 0 : Math.max(0, cursor - transitionSec);
-    const dialogue = String(shot.dialogue || "").trim();
-    if (dialogue) {
-      const pieces = splitDialogueSentences(dialogue, maxCharsPerLine);
-      const totalChars = pieces.reduce((acc, s) => acc + Math.max(1, s.length), 0);
-      const padStart = Math.min(0.25, duration * 0.08);
-      const usableDuration = Math.max(0.4, duration - padStart * 2);
-      let subCursor = effectiveStart + padStart;
-      for (const piece of pieces) {
-        const segDur = (usableDuration * Math.max(1, piece.length)) / totalChars;
+    const effectiveStart = processedClips === 0 ? 0 : Math.max(0, cursor - transitionSec);
+
+    if (Array.isArray(shot.dialogue_cues) && shot.dialogue_cues.length > 0) {
+      for (const relCue of shot.dialogue_cues) {
+        if (!relCue || !relCue.text) continue;
+        const relStart = Math.max(0, Number(relCue.start) || 0);
+        const relEnd = Math.min(duration, Number(relCue.end) || duration);
+        if (relEnd <= relStart) continue;
         cues.push({
-          start: Number(subCursor.toFixed(3)),
-          end: Number((subCursor + Math.max(0.35, segDur - 0.05)).toFixed(3)),
-          text: piece,
+          start: Number((effectiveStart + relStart).toFixed(3)),
+          end: Number((effectiveStart + relEnd).toFixed(3)),
+          text: String(relCue.text).trim(),
           shot_id: shot.shot_id,
         });
-        subCursor += segDur;
+      }
+    } else {
+      const dialogue = String(shot.dialogue || "").trim();
+      if (dialogue) {
+        const pieces = splitDialogueSentences(dialogue, maxCharsPerLine);
+        const totalChars = pieces.reduce((acc, s) => acc + Math.max(1, s.length), 0);
+
+        let windowStart;
+        let windowEnd;
+        if (Number.isFinite(Number(shot.dialogue_start_sec)) && shot.dialogue_start_sec !== null && shot.dialogue_start_sec !== undefined) {
+          windowStart = Math.max(0, Math.min(duration - 0.4, Number(shot.dialogue_start_sec)));
+          windowEnd =
+            Number.isFinite(Number(shot.dialogue_end_sec)) && shot.dialogue_end_sec !== null && shot.dialogue_end_sec !== undefined
+              ? Math.max(windowStart + 0.4, Math.min(duration - 0.05, Number(shot.dialogue_end_sec)))
+              : Math.max(windowStart + 0.4, duration - 0.1);
+        } else {
+          const inferred = inferDialogueWindowFromPrompt(shot.prompt, dialogue, duration);
+          if (inferred) {
+            windowStart = inferred.start;
+            windowEnd = inferred.end;
+          } else {
+            const padStart = Math.min(0.25, duration * 0.08);
+            windowStart = padStart;
+            windowEnd = Math.max(padStart + 0.4, duration - padStart);
+          }
+        }
+
+        const usableDuration = Math.max(0.4, windowEnd - windowStart);
+        let subCursor = effectiveStart + windowStart;
+        for (const piece of pieces) {
+          const segDur = (usableDuration * Math.max(1, piece.length)) / totalChars;
+          cues.push({
+            start: Number(subCursor.toFixed(3)),
+            end: Number((subCursor + Math.max(0.35, segDur - 0.05)).toFixed(3)),
+            text: piece,
+            shot_id: shot.shot_id,
+          });
+          subCursor += segDur;
+        }
       }
     }
+
     cursor = effectiveStart + duration;
+    processedClips += 1;
   }
   return cues;
 }
@@ -313,19 +402,30 @@ function escapeHtml(str) {
     .replace(/\n/g, "<br/>");
 }
 
+function sanitizeCssColor(val, fallback) {
+  const s = String(val || "").trim();
+  if (/^(#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-zA-Z]{3,20})$/.test(s)) {
+    return s;
+  }
+  return fallback;
+}
+
 /**
  * Render crisp CJK-safe transparent PNG subtitle overlays via local headless Chrome (bypasses missing libass/libfreetype in Homebrew ffmpeg).
  */
 async function renderSubtitleOverlayPngs(cues, { width, height, aspectRatio, outDir, style = {} }) {
   const cfg = loadAccountsConfig();
   const isVertical = height > width || aspectRatio === "9:16" || aspectRatio === "3:4";
-  const fontSize = style.fontSize || (isVertical ? 54 : 44);
+  const fontSize = Math.max(18, Math.min(120, Math.round(Number(style.fontSize) || (isVertical ? 54 : 44))));
   // Keep vertical captions well above Douyin / Xiaohongshu / Reels bottom UI controls
-  const bottomMarginPx = style.bottomMarginPx ?? (isVertical ? Math.round(height * 0.19) : Math.round(height * 0.08));
+  const bottomMarginPx = Math.max(
+    10,
+    Math.min(Math.round(height * 0.6), Math.round(Number(style.bottomMarginPx ?? (isVertical ? height * 0.19 : height * 0.08))))
+  );
   const maxBoxWidthPx = Math.round(width * (isVertical ? 0.86 : 0.8));
-  const textColor = style.textColor || "#FFFFFF";
-  const strokeColor = style.strokeColor || "#000000";
-  const bgColor = style.bgColor || "rgba(0, 0, 0, 0.42)";
+  const textColor = sanitizeCssColor(style.textColor, "#FFFFFF");
+  const strokeColor = sanitizeCssColor(style.strokeColor, "#000000");
+  const bgColor = sanitizeCssColor(style.bgColor, "rgba(0, 0, 0, 0.42)");
 
   const browser = await chromium.launch({
     channel: cfg.chrome_channel || "chrome",
@@ -468,6 +568,9 @@ export async function burnSubtitlesToVideo({
         "-preset", "medium",
         "-crf", String(crf),
         "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709",
+        "-color_trc", "bt709",
+        "-color_primaries", "bt709",
         "-c:a", "copy",
         "-movflags", "+faststart",
         passOut
@@ -484,6 +587,233 @@ export async function burnSubtitlesToVideo({
       resolution: `${finalInfo.video.width}x${finalInfo.video.height}`,
       durationSec: finalInfo.durationSec,
       bytes: finalInfo.bytes,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Zero-token local technical health check using FFmpeg:
+ * checks duration, audio stream presence, black frames, volume levels, and silence/active speech regions.
+ */
+export async function inspectClipTechnicalHealth(videoPath) {
+  const info = await probeVideoInfo(videoPath);
+  const issues = [];
+  if (!info.video) issues.push("missing_video_stream");
+  if (!info.audio) issues.push("missing_audio_stream");
+  if (info.durationSec < 2.0) issues.push(`clip_too_short_${info.durationSec}s`);
+
+  let meanVolumeDb = null;
+  let maxVolumeDb = null;
+  const blackIntervals = [];
+  const silenceIntervals = [];
+
+  try {
+    const args = ["-i", info.path];
+    if (info.video) args.push("-vf", "blackdetect=d=0.35:pix_th=0.08");
+    if (info.audio) args.push("-af", "volumedetect,silencedetect=noise=-32dB:d=0.45");
+    args.push("-f", "null", "-");
+    const { stderr } = await runFfmpeg(args);
+
+    const meanMatch = stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+    const maxMatch = stderr.match(/max_volume:\s*([-\d.]+)\s*dB/);
+    if (meanMatch) meanVolumeDb = Number(meanMatch[1]);
+    if (maxMatch) maxVolumeDb = Number(maxMatch[1]);
+
+    const blackRe = /black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)/g;
+    let bm;
+    while ((bm = blackRe.exec(stderr)) !== null) {
+      blackIntervals.push({ start: Number(bm[1]), end: Number(bm[2]), duration: Number(bm[3]) });
+    }
+
+    const silStarts = [];
+    for (const line of stderr.split("\n")) {
+      const sm = line.match(/silence_start:\s*([\d.]+)/);
+      if (sm) silStarts.push(Number(sm[1]));
+      const em = line.match(/silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/);
+      if (em) {
+        const start = silStarts.length > 0 ? silStarts.pop() : Math.max(0, Number(em[1]) - Number(em[2]));
+        silenceIntervals.push({ start: Number(start.toFixed(2)), end: Number(Number(em[1]).toFixed(2)), duration: Number(Number(em[2]).toFixed(2)) });
+      }
+    }
+  } catch (err) {
+    issues.push(`ffmpeg_probe_warning:${err.message.slice(0, 120)}`);
+  }
+
+  if (blackIntervals.some((b) => b.duration >= 0.8)) {
+    issues.push("long_black_frame_detected");
+  }
+  if (meanVolumeDb !== null && meanVolumeDb < -52) {
+    issues.push("near_silent_audio");
+  }
+
+  return {
+    ...info,
+    meanVolumeDb,
+    maxVolumeDb,
+    blackIntervals,
+    silenceIntervals,
+    healthy: issues.length === 0,
+    issues,
+  };
+}
+
+/**
+ * Estimate speech window [startSec, endSec] locally at zero LLM token cost by combining
+ * prompt beat markers with FFmpeg silence/active-audio detection.
+ */
+export async function estimateDialogueWindowLocally(videoPath, { prompt = "", dialogue = "" } = {}) {
+  const health = await inspectClipTechnicalHealth(videoPath);
+  const duration = Math.max(0.5, health.durationSec);
+  const promptWin = inferDialogueWindowFromPrompt(prompt, dialogue, duration);
+  if (promptWin) {
+    return { ...promptWin, source: "prompt_beat_window", health };
+  }
+
+  // Fallback: compute non-silent audio segments and pick the strongest trailing/mid active block
+  const sils = [...health.silenceIntervals].sort((a, b) => a.start - b.start);
+  const activeBlocks = [];
+  let cursor = 0;
+  for (const s of sils) {
+    if (s.start - cursor >= 0.5) {
+      activeBlocks.push({ start: cursor, end: s.start });
+    }
+    cursor = Math.max(cursor, s.end);
+  }
+  if (duration - cursor >= 0.5) {
+    activeBlocks.push({ start: cursor, end: duration - 0.05 });
+  }
+  if (activeBlocks.length > 0 && activeBlocks.length <= 4) {
+    const picked = activeBlocks[activeBlocks.length - 1];
+    if (picked.end - picked.start < duration * 0.82) {
+      return {
+        start: Number(picked.start.toFixed(2)),
+        end: Number(picked.end.toFixed(2)),
+        source: "ffmpeg_active_audio",
+        health,
+      };
+    }
+  }
+  return {
+    start: Number(Math.min(0.25, duration * 0.08).toFixed(2)),
+    end: Number(Math.max(0.6, duration - 0.2).toFixed(2)),
+    source: "full_clip_fallback",
+    health,
+  };
+}
+
+/**
+ * Extract a short focused sub-clip (e.g. 3-5 seconds) for surgical visual inspection
+ * so the director only inspects suspicious seconds instead of burning multimodal tokens on full videos.
+ */
+export async function extractVideoSlice(videoPath, { startSec = 0, durationSec = 4, outputPath } = {}) {
+  const info = await probeVideoInfo(videoPath);
+  const safeStart = Math.max(0, Math.min(Math.max(0, info.durationSec - 0.5), Number(startSec) || 0));
+  const safeDur = Math.max(0.5, Math.min(15, Number(durationSec) || 4));
+  const outPath = outputPath
+    ? path.resolve(outputPath)
+    : path.join(
+        path.dirname(info.path),
+        `${sanitizeFileSegment(path.basename(info.path, path.extname(info.path)))}_slice_${Math.round(safeStart)}s_${Math.round(safeDur)}s.mp4`
+      );
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  await runFfmpeg([
+    "-y",
+    "-ss", safeStart.toFixed(2),
+    "-t", safeDur.toFixed(2),
+    "-i", info.path,
+    "-c:v", "libx264",
+    "-preset", "fast",
+    "-crf", "23",
+    "-pix_fmt", "yuv420p",
+    "-c:a", "aac",
+    "-b:a", "128k",
+    "-movflags", "+faststart",
+    outPath,
+  ]);
+  const sliced = await probeVideoInfo(outPath);
+  return {
+    sourcePath: info.path,
+    slicePath: outPath,
+    startSec: safeStart,
+    durationSec: sliced.durationSec,
+    bytes: sliced.bytes,
+  };
+}
+
+/**
+ * Build ONE compact overview contact sheet for an entire episode (1 row per shot x framesPerClip columns)
+ * so the director inspects an entire 5-8 shot episode in a single low-resolution image read.
+ */
+export async function buildEpisodeOverviewSheet(
+  clipEntries,
+  outputImagePath,
+  { framesPerClip = 3, tileWidth = 260 } = {}
+) {
+  const valid = (clipEntries || []).filter((c) => c && c.path && fs.existsSync(c.path));
+  if (valid.length === 0) {
+    throw new Error("No valid clips supplied for episode overview sheet.");
+  }
+  const outPath = path.resolve(outputImagePath);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-ep-qc-"));
+  try {
+    // Lock uniform tile dimensions from the first valid clip so mixed-resolution clips never break ffmpeg's tile filter
+    const firstInfo = await probeVideoInfo(valid[0].path);
+    const srcW = firstInfo.video?.width || 720;
+    const srcH = firstInfo.video?.height || 1280;
+    const targetTileW = Math.max(120, Math.round(tileWidth / 2) * 2);
+    const targetTileH = Math.max(120, Math.round(((targetTileW * srcH) / srcW) / 2) * 2);
+    const uniformVf = `scale=${targetTileW}:${targetTileH}:flags=lanczos:force_original_aspect_ratio=decrease,pad=${targetTileW}:${targetTileH}:(ow-iw)/2:(oh-ih)/2:color=0x111111`;
+
+    let idx = 0;
+    const rowOrder = [];
+    for (const item of valid) {
+      const info = await probeVideoInfo(item.path);
+      const dur = Math.max(0.4, info.durationSec);
+      rowOrder.push({ shot_id: item.shot_id || path.basename(item.path), durationSec: dur });
+      for (let j = 0; j < framesPerClip; j += 1) {
+        // Sample at ~12%, ~51%, ~90% of each clip (start action, mid beat, end pose/dialogue)
+        const ratio = framesPerClip === 1 ? 0.5 : 0.12 + (j / (framesPerClip - 1)) * 0.78;
+        const ts = Math.max(0, Math.min(dur - 0.1, dur * ratio));
+        const framePath = path.join(tmpDir, `tile_${String(idx).padStart(4, "0")}.png`);
+        await runFfmpeg([
+          "-y",
+          "-ss", ts.toFixed(3),
+          "-i", info.path,
+          "-frames:v", "1",
+          "-vf", uniformVf,
+          framePath,
+        ]).catch(async () => {
+          await runFfmpeg([
+            "-y",
+            "-i", info.path,
+            "-frames:v", "1",
+            "-vf", uniformVf,
+            framePath,
+          ]);
+        });
+        idx += 1;
+      }
+    }
+
+    await runFfmpeg([
+      "-y",
+      "-i", path.join(tmpDir, "tile_%04d.png"),
+      "-vf", `tile=${framesPerClip}x${valid.length}:padding=6:margin=6:color=0x111111`,
+      "-frames:v", "1",
+      outPath,
+    ]);
+
+    return {
+      overviewSheetPath: outPath,
+      rows: valid.length,
+      cols: framesPerClip,
+      shotOrder: rowOrder,
+      bytes: fs.statSync(outPath).size,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

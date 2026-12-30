@@ -5,39 +5,76 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   addSlotConfig,
+  findPrimarySlotForRole,
   findSlotsByRole,
   getSlotConfig,
   removeSlotConfig,
   sanitizeFileSegment,
+  updateConcurrencyConfig,
   updateSlotConfig,
 } from "./config.mjs";
 import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
-import { checkSlotSession, dispatchToSlot, getAllSlotsStatus, reserveLeastBusySlot } from "./muse-driver.mjs";
+import { runEpisodePipeline } from "./episode-pipeline.mjs";
+import {
+  checkSlotSession,
+  dispatchToSlot,
+  getAllSlotsStatus,
+  getDispatchRuntimeStatus,
+  reserveLeastBusySlot,
+  syncMistakesToMuseSlot,
+} from "./muse-driver.mjs";
+import {
+  buildMuseMistakeBlock,
+  listMistakes,
+  recordMistake,
+} from "./mistake-book.mjs";
 import {
   buildSubtitlesFromManifest,
   burnSubtitlesToVideo,
+  extractVideoSlice,
   inspectClipContactSheet,
+  inspectClipTechnicalHealth,
   parseSrtFile,
   transcribeWithWhisper,
 } from "./subtitle-engine.mjs";
 import {
+  buildSeriesResumePacket,
+  ensureEpisodeDirs,
   initProject,
   listProjects,
   readCharacterBible,
   readShotManifest,
   resolveProjectDir,
   upsertCharacterBible,
+  upsertSeriesEpisodeHandoff,
   upsertShots,
 } from "./project.mjs";
 
 const server = new McpServer({
   name: "muse-studio",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 function jsonResult(data) {
   return {
     content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function slimDispatchResult(res) {
+  return {
+    slotId: res.slotId,
+    role: res.role,
+    serialMode: res.serialMode,
+    waitedCooldownMs: res.waitedCooldownMs,
+    appliedMistakeIds: res.appliedMistakeIds || [],
+    resolvedPermissionPrompts: (res.resolvedPermissionPrompts || []).length,
+    serviceBusy: Boolean(res.serviceBusy),
+    timedOut: Boolean(res.timedOut),
+    elapsedSec: res.elapsedSec,
+    savedFiles: (res.savedFiles || []).map((f) => ({ path: f.path, kind: f.kind, bytes: f.bytes })),
+    assistantText: res.assistantText ? String(res.assistantText).slice(0, 260) : "",
+    screenshotPath: res.screenshotPath,
   };
 }
 
@@ -48,9 +85,12 @@ const SlotIdSchema = z
   .describe("Configured Muse account slot ID (e.g. muse1, muse2, muse3, muse4, or any custom slot)");
 const AspectEnum = z.enum(["9:16", "16:9", "1:1", "4:3", "3:4", "21:9"]);
 
-function pickBestSlotForRole(role) {
+function pickBestSlotForRole(role, fallbackSlot = null) {
   const candidates = findSlotsByRole(role);
   if (candidates.length === 0) {
+    if (fallbackSlot) {
+      return findPrimarySlotForRole(role, fallbackSlot);
+    }
     throw new Error(`No slot configured with role "${role}".`);
   }
   return reserveLeastBusySlot(candidates);
@@ -62,11 +102,12 @@ server.registerTool(
   {
     title: "Studio & Multi-Account Status",
     description:
-      "Inspect the configuration, role assignment, profile initialization state, queued tasks, and busy/idle status of all configured Muse slots, plus existing AI video projects.",
+      "Inspect the configuration, role assignment, profile initialization state, queued tasks, cooldown state, anti-rate-limit serial policy, and existing AI video projects.",
     inputSchema: {},
   },
   async () => {
     return jsonResult({
+      dispatch: getDispatchRuntimeStatus(),
       slots: getAllSlotsStatus(),
       projects: listProjects(),
     });
@@ -83,10 +124,11 @@ server.registerTool(
     inputSchema: {
       slot: SlotIdSchema,
       visible: z.boolean().optional().default(false),
+      permission_policy: z.enum(["deny", "allow_once", "allow_task", "manual"]).optional(),
     },
   },
-  async ({ slot, visible }) => {
-    const res = await checkSlotSession(slot, { visible });
+  async ({ slot, visible, permission_policy }) => {
+    const res = await checkSlotSession(slot, { visible, permissionPolicy: permission_policy });
     return jsonResult(res);
   }
 );
@@ -97,11 +139,13 @@ server.registerTool(
   {
     title: "Configure Slot Role or Proxy",
     description:
-      "Update a Muse slot's label, role, system_prefix, email, proxy, or timeout_ms in config/accounts.json.",
+      "Update a Muse slot's label, role, default_media_kind, permission_prompt_policy, system_prefix, email, proxy, or timeout_ms in config/accounts.json.",
     inputSchema: {
       slot: SlotIdSchema,
       label: z.string().optional(),
       role: z.string().optional(),
+      default_media_kind: z.enum(["image", "video", "any", "none"]).optional(),
+      permission_prompt_policy: z.enum(["deny", "allow_once", "allow_task", "manual"]).optional(),
       email: z.string().optional(),
       proxy: z.string().optional(),
       system_prefix: z.string().optional(),
@@ -112,6 +156,28 @@ server.registerTool(
     const cleanPatch = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
     const updated = updateSlotConfig(slot, cleanPatch);
     return jsonResult(updated);
+  }
+);
+
+// 3a. Configure global serial lock & anti-rate-limit cooldown policy
+server.registerTool(
+  "studio_configure_concurrency",
+  {
+    title: "Configure Serial Queue & Rate-Limit Cooldown",
+    description:
+      "Update global_serial, video_serial, min_task_gap_ms, min_video_gap_ms, or busy_cooldown_ms in config/accounts.json to prevent Meta Muse rate-limit errors.",
+    inputSchema: {
+      global_serial: z.boolean().optional(),
+      video_serial: z.boolean().optional(),
+      min_task_gap_ms: z.number().int().min(0).optional(),
+      min_video_gap_ms: z.number().int().min(0).optional(),
+      busy_cooldown_ms: z.number().int().min(0).optional(),
+    },
+  },
+  async (patch) => {
+    const cleanPatch = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    const updated = updateConcurrencyConfig(cleanPatch);
+    return jsonResult({ concurrency: updated, dispatch: getDispatchRuntimeStatus() });
   }
 );
 
@@ -166,7 +232,7 @@ server.registerTool(
       name: z.string().min(1).describe("Project slug or absolute directory path"),
       title: z.string().optional(),
       aspect_ratio: AspectEnum.optional().default("9:16"),
-      target_fps: z.number().int().min(12).max(60).optional().default(30),
+      target_fps: z.number().int().min(12).max(60).optional().default(24),
       synopsis: z.string().optional().default(""),
     },
   },
@@ -182,22 +248,24 @@ server.registerTool(
   }
 );
 
-// 5. Inspect project state (bible + manifest)
+// 5. Inspect project state (bible + episode manifest)
 server.registerTool(
   "studio_get_project",
   {
-    title: "Read Project Bible & Shot Manifest",
-    description: "Read character-bible.json and shot-manifest.json for a video project.",
+    title: "Read Project Bible & Episode Shot Manifest",
+    description: "Read character-bible.json and the specified episode's shot-manifest.json (defaults to episode 1).",
     inputSchema: {
       project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
     },
   },
-  async ({ project }) => {
+  async ({ project, episode }) => {
     const projectDir = resolveProjectDir(project);
     return jsonResult({
       projectDir,
+      episode,
       bible: readCharacterBible(projectDir),
-      manifest: readShotManifest(projectDir),
+      manifest: readShotManifest(projectDir, episode),
     });
   }
 );
@@ -235,15 +303,17 @@ server.registerTool(
   }
 );
 
-// 7. Update shot manifest
+// 7. Update shot manifest (supports multi-episode series via episode number)
 server.registerTool(
   "studio_update_manifest",
   {
-    title: "Update Shot Manifest",
+    title: "Update Episode Shot Manifest",
     description:
-      "Add or update storyboard shots in shot-manifest.json (prompts, assigned slot, duration, reference images, generated clip paths, status).",
+      "Add or update storyboard shots in an episode's shot-manifest.json (episode 1 uses root shot-manifest.json; episode >= 2 uses episodes/epNN/shot-manifest.json).",
     inputSchema: {
       project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
+      title: z.string().optional(),
       aspect_ratio: AspectEnum.optional(),
       target_fps: z.number().int().min(12).max(60).optional(),
       shots: z.array(
@@ -253,37 +323,60 @@ server.registerTool(
           title: z.string().optional(),
           assigned_slot: SlotIdSchema.optional(),
           duration_sec: z.number().int().min(4).max(30).optional(),
+          chain_from_prev: z.boolean().optional().describe("Auto-prepend previous shot's last_frame_path when running studio_run_episode"),
           camera: z.string().optional(),
           dialogue: z.string().optional(),
+          dialogue_start_sec: z.number().min(0).optional(),
+          dialogue_end_sec: z.number().positive().optional(),
+          dialogue_cues: z
+            .array(
+              z.object({
+                start: z.number().min(0),
+                end: z.number().positive(),
+                text: z.string().min(1),
+              })
+            )
+            .optional(),
           audio_notes: z.string().optional(),
           prompt: z.string().optional(),
           reference_images: z.array(z.string()).optional(),
           clip_path: z.string().optional(),
           edited_clip_path: z.string().optional(),
           last_frame_path: z.string().optional(),
+          qc_status: z.enum(["pending", "passed", "needs_fix", "fixed"]).optional(),
+          qc_defects: z.array(z.string()).optional(),
+          qc_notes: z.string().optional(),
           status: z.enum(["pending", "generating", "review", "editing", "done", "approved", "failed"]).optional(),
           notes: z.string().optional(),
         })
       ),
     },
   },
-  async ({ project, aspect_ratio, target_fps, shots }) => {
+  async ({ project, episode, title, aspect_ratio, target_fps, shots }) => {
     const res = await upsertShots(project, {
+      episode,
+      title,
       aspectRatio: aspect_ratio,
       targetFps: target_fps,
       shots,
     });
-    return jsonResult(res);
+    return jsonResult({
+      projectDir: res.projectDir,
+      episodeNumber: res.episodeNumber,
+      episodeTag: res.episodeTag,
+      manifestPath: res.manifestPath,
+      shotCount: res.manifest.shots.length,
+    });
   }
 );
 
-// 8. Specialized tool: muse1 (Character Modeling & Visual Assets)
+// 8. Specialized tool: Character Modeling & Visual Assets (routes by role "character_modeling", default muse2)
 server.registerTool(
   "muse1_character",
   {
-    title: "Muse1: Character Modeling & First-Frame Design",
+    title: "Character Modeling & First-Frame Design (Image Role)",
     description:
-      "Dispatch a character design, turnaround sheet, or first-frame key visual generation task to the character-modeling slot (default: muse1). Automatically downloads images into the project's assets/characters directory and updates character-bible.json.",
+      "Dispatch a character design, turnaround sheet, or first-frame key visual generation task to the configured character_modeling slot (current default: muse2, pure image slot). Automatically downloads images into the project's assets/characters directory and updates character-bible.json.",
     inputSchema: {
       project: z.string().min(1).describe("Project name or path"),
       character_id: z.string().min(1).describe("Character or keyframe identifier (used for filename and bible registration)"),
@@ -291,14 +384,14 @@ server.registerTool(
       prompt: z.string().min(1).describe("Detailed Muse Image 2 visual prompt"),
       aspect_ratio: AspectEnum.optional().default("9:16"),
       reference_images: z.array(z.string()).optional().default([]),
-      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to muse1 or idle character_modeling slot)"),
+      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to configured character_modeling slot, e.g. muse2)"),
       new_chat: z.boolean().optional().default(true),
       visible: z.boolean().optional().default(false),
       timeout_ms: z.number().int().positive().optional(),
     },
   },
   async ({ project, character_id, character_name, prompt, aspect_ratio, reference_images, slot, new_chat, visible, timeout_ms }) => {
-    const targetSlot = slot || "muse1";
+    const targetSlot = slot || pickBestSlotForRole("character_modeling", "muse2");
     const projectDir = resolveProjectDir(project);
     const outDir = path.join(projectDir, "assets", "characters");
     const fullPrompt = `${prompt}\nAspect ratio: ${aspect_ratio}. Generate a crisp, high-resolution image with Muse Image 2.`;
@@ -310,6 +403,7 @@ server.registerTool(
       outputDir: outDir,
       filePrefix: character_id,
       expectMedia: "image",
+      project: projectDir,
       newChat: new_chat,
       timeoutMs: timeout_ms,
       visible,
@@ -329,25 +423,26 @@ server.registerTool(
         // project may not have bible initialized yet
       }
     }
-    return jsonResult({ ...result, registeredReferenceImages: imagePaths });
+    return jsonResult({ ...slimDispatchResult(result), registeredReferenceImages: imagePaths });
   }
 );
 
-// 9. Specialized tool: muse2 (Primary Video Production - 2B token main slot)
+// 9. Specialized tool: Primary Video Production (routes by role "video_generation", default muse1 2B slot, strictly serial)
 server.registerTool(
   "muse2_video",
   {
-    title: "Muse2: Generate Storyboard Video Clip",
+    title: "Primary Storyboard Video Clip (Video Role, Serial)",
     description:
-      "Dispatch a Muse Video 2 clip generation task to the primary video slot (default: muse2). Uploads character/first-frame reference images, waits for video render, saves the .mp4 into assets/clips, and updates shot-manifest.json.",
+      "Dispatch a single Muse Video 2 clip generation task strictly serially to the configured video_generation slot (default: muse1). For shooting a whole episode with zero LLM loop overhead, prefer studio_run_episode.",
     inputSchema: {
       project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
       shot_id: z.string().min(1).describe("Shot identifier, e.g. shot_01"),
       prompt: z.string().min(1).describe("Detailed Muse Video 2 prompt including camera, motion, dialogue, and audio"),
       duration_sec: z.number().int().min(4).max(30).optional().default(12),
       aspect_ratio: AspectEnum.optional().default("9:16"),
       reference_images: z.array(z.string()).optional().default([]),
-      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to muse2)"),
+      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to configured video_generation slot, e.g. muse1)"),
       extract_end_frame: z.boolean().optional().default(true).describe("Auto-extract last PNG frame for seamless continuation of the next shot"),
       new_chat: z.boolean().optional().default(true),
       visible: z.boolean().optional().default(false),
@@ -356,6 +451,7 @@ server.registerTool(
   },
   async ({
     project,
+    episode,
     shot_id,
     prompt,
     duration_sec,
@@ -367,18 +463,18 @@ server.registerTool(
     visible,
     timeout_ms,
   }) => {
-    const targetSlot = slot || "muse2";
-    const projectDir = resolveProjectDir(project);
-    const outDir = path.join(projectDir, "assets", "clips");
+    const targetSlot = slot || pickBestSlotForRole("video_generation", "muse1");
+    const epPaths = ensureEpisodeDirs(project, episode);
     const fullPrompt = `Generate a ${duration_sec}-second ${aspect_ratio} video with Muse Video 2 (with synchronized native audio):\n${prompt}`;
 
     const result = await dispatchToSlot({
       slotId: targetSlot,
       prompt: fullPrompt,
       attachments: reference_images,
-      outputDir: outDir,
+      outputDir: epPaths.clipsDir,
       filePrefix: shot_id,
       expectMedia: "video",
+      project: epPaths.projectDir,
       newChat: new_chat,
       timeoutMs: timeout_ms,
       visible,
@@ -388,12 +484,13 @@ server.registerTool(
     let lastFrame = null;
     if (videoFile && extract_end_frame) {
       const safeShot = sanitizeFileSegment(shot_id, "shot");
-      const frameTarget = path.join(projectDir, "assets", "frames", `${safeShot}_last_frame.png`);
+      const frameTarget = path.join(epPaths.framesDir, `${safeShot}_last_frame.png`);
       lastFrame = await extractLastFrame(videoFile.path, frameTarget).catch(() => null);
     }
 
     try {
-      await upsertShots(projectDir, {
+      await upsertShots(epPaths.projectDir, {
+        episode: epPaths.episodeNumber,
         shots: [
           {
             shot_id,
@@ -411,26 +508,27 @@ server.registerTool(
       // ignore if manifest not initialized
     }
 
-    return jsonResult({ ...result, videoFile, lastFrame });
+    return jsonResult({ ...slimDispatchResult(result), videoFile, lastFrame });
   }
 );
 
-// 10. Specialized tool: muse3 (Video Editing / Continuation / QC)
+// 10. Specialized tool: Video Editing / Continuation / Serial Standby (routes by role "video_edit_and_extend", default muse3)
 server.registerTool(
   "muse3_edit",
   {
-    title: "Muse3: Localized Video Edit or Clip Continuation",
+    title: "Localized Video Edit or Serial Standby (Edit Role, Serial)",
     description:
-      "Dispatch a localized video edit, clip continuation, or refinement task to the edit slot (default: muse3). Uploads the source video (and optional reference images), saves the refined .mp4 into assets/edits, and updates shot-manifest.json.",
+      "Dispatch a localized video edit, clip continuation, or serial standby task to the configured video_edit_and_extend slot (default: muse3) under global anti-rate-limit serialization.",
     inputSchema: {
       project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
       shot_id: z.string().min(1),
       source_media_paths: z.array(z.string()).min(1).describe("Source video and/or reference image paths to upload"),
       instruction: z.string().min(1).describe("Natural-language edit or clip continuation instruction"),
       mode: z.enum(["edit", "extend"]).optional().default("edit"),
       duration_sec: z.number().int().min(4).max(30).optional().default(12),
       aspect_ratio: AspectEnum.optional().default("9:16"),
-      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to muse3)"),
+      slot: SlotIdSchema.optional().describe("Override slot ID (defaults to configured video_edit_and_extend slot, e.g. muse3)"),
       new_chat: z.boolean().optional().default(true),
       visible: z.boolean().optional().default(false),
       timeout_ms: z.number().int().positive().optional(),
@@ -438,6 +536,7 @@ server.registerTool(
   },
   async ({
     project,
+    episode,
     shot_id,
     source_media_paths,
     instruction,
@@ -449,9 +548,8 @@ server.registerTool(
     visible,
     timeout_ms,
   }) => {
-    const targetSlot = slot || "muse3";
-    const projectDir = resolveProjectDir(project);
-    const outDir = path.join(projectDir, "assets", "edits");
+    const targetSlot = slot || pickBestSlotForRole("video_edit_and_extend", "muse3");
+    const epPaths = ensureEpisodeDirs(project, episode);
     const modeHeader =
       mode === "extend"
         ? `Continue/extend the uploaded clip seamlessly for ${duration_sec} seconds in ${aspect_ratio} with synchronized audio:`
@@ -461,9 +559,10 @@ server.registerTool(
       slotId: targetSlot,
       prompt: `${modeHeader}\n${instruction}`,
       attachments: source_media_paths,
-      outputDir: outDir,
+      outputDir: epPaths.editsDir,
       filePrefix: `${shot_id}_${mode}`,
       expectMedia: "video",
+      project: epPaths.projectDir,
       newChat: new_chat,
       timeoutMs: timeout_ms,
       visible,
@@ -471,12 +570,14 @@ server.registerTool(
 
     const videoFile = result.savedFiles.find((f) => f.kind === "video") || null;
     try {
-      await upsertShots(projectDir, {
+      await upsertShots(epPaths.projectDir, {
+        episode: epPaths.episodeNumber,
         shots: [
           {
             shot_id,
             edited_clip_path: videoFile?.path,
             status: videoFile ? "done" : "review",
+            qc_status: videoFile ? "fixed" : "needs_fix",
           },
         ],
       });
@@ -484,7 +585,7 @@ server.registerTool(
       // ignore
     }
 
-    return jsonResult({ ...result, videoFile });
+    return jsonResult({ ...slimDispatchResult(result), videoFile });
   }
 );
 
@@ -503,6 +604,9 @@ server.registerTool(
       output_dir: z.string().optional(),
       file_prefix: z.string().optional(),
       expect_media: z.enum(["image", "video", "any", "none"]).optional().default("any"),
+      project: z.string().optional().describe("Optional project slug/path for scoped mistake-book rule injection"),
+      inject_mistakes: z.boolean().optional().default(true),
+      mistake_tags: z.array(z.string()).optional().default([]),
       new_chat: z.boolean().optional().default(true),
       use_system_prefix: z.boolean().optional().default(true),
       visible: z.boolean().optional().default(false),
@@ -517,6 +621,9 @@ server.registerTool(
     output_dir,
     file_prefix,
     expect_media,
+    project,
+    inject_mistakes,
+    mistake_tags,
     new_chat,
     use_system_prefix,
     visible,
@@ -534,12 +641,15 @@ server.registerTool(
       outputDir: output_dir,
       filePrefix: file_prefix,
       expectMedia: expect_media,
+      project: project ? resolveProjectDir(project) : null,
+      injectMistakes: inject_mistakes,
+      mistakeTags: mistake_tags,
       newChat: new_chat,
       useSystemPrefix: use_system_prefix,
       visible,
       timeoutMs: timeout_ms,
     });
-    return jsonResult(res);
+    return jsonResult(slimDispatchResult(res));
   }
 );
 
@@ -569,10 +679,12 @@ server.registerTool(
       "Concatenate project shots (preferring edited_clip_path over clip_path) or explicit clip_paths, upscale/fit to target aspect ratio (e.g. 1080x1920), apply optional smooth xfade transitions, optional BGM mixing with voice ducking, optional styled CJK subtitle burn-in, and normalize audio to -14 LUFS.",
     inputSchema: {
       project: z.string().optional(),
+      episode: z.number().int().min(1).optional().default(1),
       clip_paths: z.array(z.string()).optional(),
       output_path: z.string().optional(),
       aspect_ratio: AspectEnum.optional(),
       fps: z.number().int().min(12).max(60).optional(),
+      match_source_fps: z.boolean().optional().default(true).describe("Preserve source clip native FPS (e.g. 24fps) to avoid frame duplication judder"),
       normalize_audio: z.boolean().optional().default(true),
       crf: z.number().int().min(12).max(28).optional().default(18),
       transition: z.enum(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]).optional().default("none"),
@@ -595,10 +707,12 @@ server.registerTool(
   },
   async ({
     project,
+    episode,
     clip_paths,
     output_path,
     aspect_ratio,
     fps,
+    match_source_fps,
     normalize_audio,
     crf,
     transition,
@@ -612,10 +726,12 @@ server.registerTool(
   }) => {
     const res = await renderProject({
       project,
+      episode,
       clipPaths: clip_paths,
       outputPath: output_path,
       aspectRatio: aspect_ratio,
       fps,
+      matchSourceFps: match_source_fps,
       normalizeAudio: normalize_audio,
       crf,
       transition,
@@ -667,6 +783,7 @@ server.registerTool(
       video_path: z.string().min(1),
       output_path: z.string().optional(),
       project: z.string().optional().describe("Auto-extract timed dialogue cues from this project's shot-manifest.json"),
+      episode: z.number().int().min(1).optional().default(1),
       srt_path: z.string().optional(),
       cues: z
         .array(
@@ -690,6 +807,7 @@ server.registerTool(
     video_path,
     output_path,
     project,
+    episode,
     srt_path,
     cues,
     use_whisper,
@@ -708,6 +826,7 @@ server.registerTool(
       resolvedCues = parseSrtFile(srt_path);
     } else if ((!resolvedCues || resolvedCues.length === 0) && project) {
       resolvedCues = await buildSubtitlesFromManifest(project, {
+        episode,
         transitionSec: transition_sec,
         maxCharsPerLine: aspect_ratio === "16:9" ? 22 : 15,
       });
@@ -726,15 +845,16 @@ server.registerTool(
   }
 );
 
-// 16. Specialized tool: muse1 episode cover / poster generator
+// 16. Specialized tool: Episode Cover / Poster Generator (routes by role "character_modeling", default muse2)
 server.registerTool(
   "muse1_cover",
   {
-    title: "Muse1: Generate Episode Cover / Thumbnail",
+    title: "Generate Episode Cover / Thumbnail (Image Role)",
     description:
-      "Dispatch a high-CTR cover/thumbnail generation task to muse1 (or custom slot) using Muse Image 2 typography + character references, saving into assets/final/.",
+      "Dispatch a high-CTR cover/thumbnail generation task to the configured character_modeling slot (default: muse2) using Muse Image 2 typography + character references, saving into assets/final/.",
     inputSchema: {
       project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
       cover_id: z.string().optional().default("cover"),
       headline_text: z.string().min(1).describe("Exact title text to render cleanly on the cover"),
       visual_prompt: z.string().min(1).describe("Scene, character expression, framing, and color mood"),
@@ -745,10 +865,9 @@ server.registerTool(
       timeout_ms: z.number().int().positive().optional(),
     },
   },
-  async ({ project, cover_id, headline_text, visual_prompt, aspect_ratio, reference_images, slot, visible, timeout_ms }) => {
-    const targetSlot = slot || "muse1";
-    const projectDir = resolveProjectDir(project);
-    const outDir = path.join(projectDir, "assets", "final");
+  async ({ project, episode, cover_id, headline_text, visual_prompt, aspect_ratio, reference_images, slot, visible, timeout_ms }) => {
+    const targetSlot = slot || pickBestSlotForRole("character_modeling", "muse2");
+    const epPaths = ensureEpisodeDirs(project, episode);
     const safeCover = sanitizeFileSegment(cover_id, "cover");
     const fullPrompt = [
       `Design a high-impact cinematic episode poster/cover in ${aspect_ratio} using Muse Image 2.`,
@@ -761,14 +880,318 @@ server.registerTool(
       slotId: targetSlot,
       prompt: fullPrompt,
       attachments: reference_images,
-      outputDir: outDir,
+      outputDir: epPaths.finalDir,
       filePrefix: safeCover,
       expectMedia: "image",
+      project: epPaths.projectDir,
       newChat: true,
       timeoutMs: timeout_ms,
       visible,
     });
-    return jsonResult(result);
+    const coverFile = result.savedFiles.find((f) => f.kind === "image") || null;
+    if (coverFile) {
+      await upsertSeriesEpisodeHandoff(epPaths.projectDir, {
+        episode_number: epPaths.episodeNumber,
+        cover_path: coverFile.path,
+      }).catch(() => {});
+    }
+    return jsonResult({ ...slimDispatchResult(result), coverFile });
+  }
+);
+
+// 17. Record a visual/audio defect into Muse's persistent Mistake Book
+server.registerTool(
+  "studio_record_mistake",
+  {
+    title: "Record Visual Defect into Muse Mistake Book",
+    description:
+      "Save a detected video/image visual defect and its actionable Muse rule into the persistent Muse Mistake Book (global or project-scoped). Future prompts sent to Muse automatically inject relevant rules so Muse does not repeat the mistake.",
+    inputSchema: {
+      id: z.string().optional(),
+      scope: z.enum(["global", "project"]).optional().default("global"),
+      project: z.string().optional().describe("Required when scope is project"),
+      media_kind: z.enum(["video", "image", "all"]).optional().default("video"),
+      category: z
+        .enum([
+          "physics_lighting",
+          "anatomy_hands",
+          "prop_continuity",
+          "action_staging",
+          "audio_lipsync",
+          "identity_wardrobe",
+          "general",
+        ])
+        .optional()
+        .default("physics_lighting"),
+      severity: z.enum(["critical", "high", "medium"]).optional().default("high"),
+      tags: z.array(z.string()).optional().default([]),
+      defect_observed: z.string().min(1).describe("Concrete defect observed during visual QC"),
+      root_cause: z.string().optional().default(""),
+      muse_rule: z.string().min(1).describe("Concise, strict English guardrail rule injected directly into Muse prompts and memory"),
+      positive_replacement: z.string().optional().default(""),
+      source_shot: z.string().optional().default(""),
+    },
+  },
+  async ({
+    id,
+    scope,
+    project,
+    media_kind,
+    category,
+    severity,
+    tags,
+    defect_observed,
+    root_cause,
+    muse_rule,
+    positive_replacement,
+    source_shot,
+  }) => {
+    const res = recordMistake({
+      id,
+      scope,
+      project,
+      mediaKind: media_kind,
+      category,
+      severity,
+      tags,
+      defectObserved: defect_observed,
+      rootCause: root_cause,
+      museRule: muse_rule,
+      positiveReplacement: positive_replacement,
+      sourceShot: source_shot,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 18. List Muse Mistake Book entries & preview injected guardrail block
+server.registerTool(
+  "studio_list_mistakes",
+  {
+    title: "List Muse Mistake Book Rules",
+    description:
+      "Inspect all active global and optional project-scoped rules stored for Muse, plus optionally preview the exact guardrail block injected for a sample prompt.",
+    inputSchema: {
+      project: z.string().optional(),
+      media_kind: z.enum(["video", "image", "all", "any"]).optional(),
+      preview_prompt: z.string().optional().describe("Optional prompt text to preview which rules will be injected to Muse"),
+    },
+  },
+  async ({ project, media_kind, preview_prompt }) => {
+    const entries = listMistakes({ project: project || null, includeGlobal: true, mediaKind: media_kind || null });
+    const preview = preview_prompt
+      ? buildMuseMistakeBlock({ prompt: preview_prompt, mediaKind: media_kind || "video", project: project || null })
+      : null;
+    return jsonResult({ count: entries.length, entries, preview });
+  }
+);
+
+// 19. Sync unsynced mistake-book rules directly into a Muse slot's persistent account memory
+server.registerTool(
+  "studio_sync_mistakes_to_muse",
+  {
+    title: "Sync Mistake Book to Muse Account Memory",
+    description:
+      "Send unsynced visual quality & physics guardrails directly to a Muse account slot as a text-only memory update (no image/video generated, strictly serial) so Muse remembers them across chats.",
+    inputSchema: {
+      slot: SlotIdSchema,
+      project: z.string().optional(),
+      force_all: z.boolean().optional().default(false),
+      visible: z.boolean().optional().default(false),
+      timeout_ms: z.number().int().positive().optional().default(120000),
+    },
+  },
+  async ({ slot, project, force_all, visible, timeout_ms }) => {
+    const res = await syncMistakesToMuseSlot({
+      slotId: slot,
+      project: project || null,
+      forceAll: force_all,
+      visible,
+      timeoutMs: timeout_ms,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 20. Automated End-to-End Serial Episode Runner (Zero LLM calls between shots)
+server.registerTool(
+  "studio_run_episode",
+  {
+    title: "Run Whole Episode Pipeline Serially (Zero LLM Loop)",
+    description:
+      "Execute an entire episode's pending/failed shots locally and strictly serially in ONE call: auto-injects Muse Mistake Book rules, observes anti-rate-limit cooldowns, auto-resolves permission prompts, retries upstream serviceBusy with serial fallback, chains previous shot last frames, runs zero-token FFmpeg health checks & speech-window estimation, renders native-FPS BT.709 MP4 with synced subtitles, extracts the episode ending frame for Episode N+1 continuity, and returns ONE compact episode overview QC contact sheet.",
+    inputSchema: {
+      project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
+      only_shot_ids: z.array(z.string()).optional().describe("Optional subset of shot_ids to shoot or reshoot"),
+      force_reshoot: z.boolean().optional().default(false),
+      primary_slot: SlotIdSchema.optional(),
+      fallback_slot: z
+        .union([z.literal(""), SlotIdSchema])
+        .optional()
+        .describe("Standby slot for serial fallback after busy retries (pass empty string to disable)"),
+      max_busy_retries: z.number().int().min(0).max(5).optional().default(2),
+      auto_chain_last_frame: z.boolean().optional().default(true),
+      auto_render: z.boolean().optional().default(true),
+      transition: z.enum(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]).optional().default("fade"),
+      transition_sec: z.number().min(0.1).max(2.0).optional().default(0.4),
+      bgm_path: z.string().optional(),
+      bgm_volume: z.number().min(0.02).max(1.0).optional().default(0.18),
+      bgm_ducking: z.boolean().optional().default(true),
+      burn_subtitles: z.boolean().optional().default(true),
+      output_path: z.string().optional(),
+      frames_per_clip: z.number().int().min(1).max(6).optional().default(3),
+      tile_width: z.number().int().min(160).max(480).optional().default(260),
+      visible: z.boolean().optional().default(false),
+    },
+  },
+  async ({
+    project,
+    episode,
+    only_shot_ids,
+    force_reshoot,
+    primary_slot,
+    fallback_slot,
+    max_busy_retries,
+    auto_chain_last_frame,
+    auto_render,
+    transition,
+    transition_sec,
+    bgm_path,
+    bgm_volume,
+    bgm_ducking,
+    burn_subtitles,
+    output_path,
+    frames_per_clip,
+    tile_width,
+    visible,
+  }) => {
+    const res = await runEpisodePipeline({
+      project,
+      episode,
+      onlyShotIds: only_shot_ids,
+      forceReshoot: force_reshoot,
+      primarySlot: primary_slot,
+      fallbackSlot: fallback_slot,
+      maxBusyRetries: max_busy_retries,
+      autoChainLastFrame: auto_chain_last_frame,
+      autoRender: auto_render,
+      transition,
+      transitionSec: transition_sec,
+      bgmPath: bgm_path,
+      bgmVolume: bgm_volume,
+      bgmDucking: bgm_ducking,
+      burnSubtitles: burn_subtitles,
+      renderOutputPath: output_path,
+      framesPerClip: frames_per_clip,
+      tileWidth: tile_width,
+      visible,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 21. Cross-Session Series Resume Packet (1 call to continue Episode N+1 in a fresh chat)
+server.registerTool(
+  "studio_resume_series",
+  {
+    title: "Resume Series in Fresh Session (Cross-Episode Handoff)",
+    description:
+      "Load a compact continuity packet when starting Episode N in a new clean chat: returns locked character-bible references, previous episode ending summary, cliffhanger, character states, ending_frame_path for seamless visual continuation, active Muse Mistake Book summary, and nextEpisodeNumber.",
+    inputSchema: {
+      project: z.string().min(1),
+    },
+  },
+  async ({ project }) => {
+    const packet = buildSeriesResumePacket(project);
+    const mistakes = listMistakes({ project: packet.projectDir, includeGlobal: true, activeOnly: true });
+    return jsonResult({
+      ...packet,
+      activeMistakeBook: {
+        count: mistakes.length,
+        rules: mistakes.map((m) => ({
+          id: m.id,
+          category: m.category,
+          severity: m.severity,
+          positive_replacement: m.positive_replacement,
+        })),
+      },
+    });
+  }
+);
+
+// 22. Save Episode Plot & Continuity Handoff for Next Session
+server.registerTool(
+  "studio_save_episode_handoff",
+  {
+    title: "Save Episode Continuity Handoff (Series Memory)",
+    description:
+      "Persist an episode's plot summary, cliffhanger, character states, ending_frame_path, cover_path, and completion status into series-memory.json so a fresh session can seamlessly continue Episode N+1.",
+    inputSchema: {
+      project: z.string().min(1),
+      episode: z.number().int().min(1),
+      title: z.string().optional(),
+      ending_summary: z.string().optional(),
+      cliffhanger: z.string().optional(),
+      character_states: z.record(z.string()).optional(),
+      ending_frame_path: z.string().optional(),
+      final_video_path: z.string().optional(),
+      cover_path: z.string().optional(),
+      status: z.enum(["in_progress", "review", "completed", "approved"]).optional(),
+    },
+  },
+  async ({
+    project,
+    episode,
+    title,
+    ending_summary,
+    cliffhanger,
+    character_states,
+    ending_frame_path,
+    final_video_path,
+    cover_path,
+    status,
+  }) => {
+    const res = await upsertSeriesEpisodeHandoff(project, {
+      episode_number: episode,
+      title,
+      ending_summary,
+      cliffhanger,
+      character_states,
+      ending_frame_path,
+      final_video_path,
+      cover_path,
+      status,
+    });
+    return jsonResult({
+      memoryPath: res.memoryPath,
+      episode: res.episode,
+    });
+  }
+);
+
+// 23. Surgical Video Slice & Zero-Token Technical Health Check (Tier-3 Focused QC)
+server.registerTool(
+  "studio_slice_clip",
+  {
+    title: "Slice Clip Segment & Run Technical Health Check",
+    description:
+      "Run zero-token FFmpeg technical health check (black frames, silence, volume, duration) and optionally extract a short 3-5s MP4 slice for low-cost focused visual inspection of a suspected defect.",
+    inputSchema: {
+      video_path: z.string().min(1),
+      start_sec: z.number().min(0).optional(),
+      duration_sec: z.number().min(0.5).max(15).optional().default(4),
+      output_path: z.string().optional(),
+      health_only: z.boolean().optional().default(false),
+    },
+  },
+  async ({ video_path, start_sec, duration_sec, output_path, health_only }) => {
+    const health = await inspectClipTechnicalHealth(video_path);
+    const slice =
+      !health_only && start_sec !== undefined
+        ? await extractVideoSlice(video_path, { startSec: start_sec, durationSec: duration_sec, outputPath: output_path })
+        : null;
+    return jsonResult({ health, slice });
   }
 );
 

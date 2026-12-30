@@ -4,9 +4,23 @@
 
 | 槽位 | 账号邮箱 | 默认职能 | 持久化 Profile 路径 |
 | :--- | :--- | :--- | :--- |
-| `muse1` | `account1@example.com`（见本地 `config/accounts.json`） | 角色建模 / 三视图 / 首帧定妆图（Muse Image 2） | `~/.muse-studio/profiles/muse1` |
-| `muse2` | `account2@example.com`（见本地 `config/accounts.json`） | 主分镜视频产线（Muse Video 2） | `~/.muse-studio/profiles/muse2` |
-| `muse3` | `account3@example.com`（见本地 `config/accounts.json`） | 局部改片 / 尾帧续写 / 质检（Muse Video 2） | `~/.muse-studio/profiles/muse3` |
+| `muse1` | `account1@example.com`（见本地 `config/accounts.json`） | 主分镜视频产线（主力高配额号，Muse Video 2，严格单线程串行） | `~/.muse-studio/profiles/muse1` |
+| `muse2` | `account2@example.com`（见本地 `config/accounts.json`） | 角色建模 / 三视图 / 首帧定妆 / 单集封面（纯 Muse Image 2，不抢视频队列） | `~/.muse-studio/profiles/muse2` |
+| `muse3` | `account3@example.com`（见本地 `config/accounts.json`） | 局部改片 / 尾帧续写 / 主号冷却时的串行备援（Muse Video 2，严禁并发） | `~/.muse-studio/profiles/muse3` |
+
+### 防限流串行调度锁（默认开启）
+为避免 Meta Muse 视频算力队列并发限流，底层驱动默认启用**跨进程全局串行锁 + 冷却间隔**（配置位于 `config/accounts.json` 的 `concurrency` 段）：
+* `global_serial: true`：全工作室同一时刻最多运行 1 个 Muse 任务，多个请求自动排队顺序执行，绝不并发。
+* `video_serial: true`：即使关闭全局串行，所有视频生成与修片任务仍强制单队列串行。
+* `min_task_gap_ms: 5000` / `min_video_gap_ms: 20000`：任务最小间隔 5 秒，视频镜头最小间隔 20 秒。
+* `busy_cooldown_ms: 60000`：任意槽位收到 Meta“服务/模型繁忙”提示后，自动记录 60 秒冷却退避期，防止连续撞墙。
+
+```bash
+# 查看当前串行队列状态与冷却倒计时
+node src/cli.mjs status
+# 调整冷却间隔（毫秒）
+node src/cli.mjs concurrency --global-serial true --video-gap 20000 --busy-cooldown 60000
+```
 
 ## 一、首次一次性登录（只需做一次）
 
@@ -41,16 +55,20 @@ node src/cli.mjs remove-slot muse4
 
 也可以直接编辑本地 `config/accounts.json`（或在对话中调用 `studio_add_slot` / `studio_configure_slot` / `studio_remove_slot`），支持为每个槽位配置独立的 `role`、`system_prefix` 与 `proxy`（如 `http://127.0.0.1:7897`）。若 Meta 修改网页按钮结构，只需更新 `config/selectors.json`。
 
-## 四、视频质检、自动字幕与后期合成能力
+## 四、一键整集流水线、跨会话分集联动、Muse 错题集与本地后期
 
-`muse-studio` MCP 内置全套本地免费后期能力（不依赖第三方付费插件）：
-* **视觉质检接触表 (`studio_inspect_clip`)**：对每个生成的视频片段抽取 3x2 网格帧图 + 媒体体检参数，辅助自动审查人脸、服饰与穿帮。
-* **安全区中文字幕 (`studio_subtitle`)**：自动读取 `shot-manifest.json` 台词（或 `.srt` / 可选本地 `whisper-cli`）生成 `.srt` 并通过无头 Chrome 渲染透明描边 PNG 叠加烧录，自动避开竖屏底部 UI 遮挡区，不依赖 `libass`。
-* **平滑转场与 BGM 闪避混音 (`studio_render`)**：支持 `xfade` 镜头转场、BGM 自动循环配乐并在人声对白处通过 `sidechaincompress` 自动压低音量，整体对齐 `-14 LUFS` 响度。
-* **爆款封面生成 (`muse1_cover`)**：调用 Muse Image 2 结合主角参考图与大字标题排版输出剧集封面。
+`muse-studio` MCP 内置全套本地免费后期、省流批处理与跨集联动能力（不依赖第三方付费插件）：
+* **一键整集自动制片 (`studio_run_episode`)**：只需调用 1 次 MCP 工具，本地 Node 自动串行拍完本集全部待拍镜头（自动带错题本、自动 20 秒冷却、自动解 Sentinel 权限卡、遇繁忙自动退避重试与备援切换、自动尾帧接力、0 额度本地 FFmpeg 体检与说话时间窗探测、原生 `24fps + BT.709` 压字幕合片），最后只回传 1 张整集汇总质检拼图与精简摘要，大幅降低大模型调用额度。
+* **跨会话分集联动 (`studio_resume_series` / `studio_save_episode_handoff`)**：支持“1 集开 1 个干净新会话”，同一部剧共用项目目录（`episodes/ep02/` 分集隔离不覆盖前集），通过 `series-memory.json` 自动继承全剧角色参考图、上一集尾帧 PNG、结尾剧情总结、悬念钩子与角色当前状态。
+* **三级省流质检 (`studio_slice_clip` / `studio_inspect_clip`)**：本地 FFmpeg 自动查黑帧/静音/时长 → 导演看 1 张低清整集汇总拼图 → 仅对可疑镜头切出 3~5 秒局部片段精查，避免反复读取整段高清视频。
+* **Muse 错题集记忆引擎 (`studio_record_mistake` / `studio_list_mistakes` / `studio_sync_mistakes_to_muse`)**：把每次质检发现的穿帮沉淀为结构化英文铁律（全局 `~/.muse-studio/muse-mistake-book.json` + 项目级 `mistake-book.json`），每次派发自动检索集成进 Prompt，并支持纯文本串行同步进各 Muse 账号原生「记忆」。
+* **安全区中文字幕与原生帧率合片 (`studio_subtitle` / `studio_render`)**：按核定 `dialogue_cues` 或本地人声活跃窗对齐台词，无头 Chrome 渲染透明描边 PNG 叠烧避开竖屏底部遮挡区；默认保留源片 `24fps`、标准 `BT.709`、支持 `xfade` 转场与 BGM `sidechaincompress` 人声闪避混音。
+* **爆款封面生成 (`muse1_cover`)**：自动路由至 `character_modeling` 槽位调用 Muse Image 2 结合主角参考图与大字标题排版输出各集封面。
 
 ```bash
 # 命令行快捷调用示例
+node src/cli.mjs mistakes list
+node src/cli.mjs mistakes sync all
 node src/cli.mjs inspect ./clip.mp4
 node src/cli.mjs render my-drama --transition fade --bgm ./bgm.mp3 --subtitles
 ```
