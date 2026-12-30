@@ -47,3 +47,14 @@ node src/cli.mjs remove-slot muse4
 * 命令行追加 `--visible`
 * 或在 MCP 调用时传 `visible: true`
 * 或设置环境变量 `MUSE_VISIBLE=1`
+
+---
+
+## 五、免责声明（Disclaimer）
+
+1. **非官方项目声明**：本项目为独立的开源学习、本地 MCP 协议实践与多媒体自动化编排工具，与 Meta Platforms, Inc.、Muse 及任何相关商标持有人均无隶属、授权、赞助或合作关系。
+2. **合法合规使用**：本项目仅在用户本地通过标准浏览器接口编排个人已合法持有的账号会话，以及调用本地 FFmpeg 进行视频后期处理，不包含任何绕过付费机制、破解加密协议或未授权访问的内容。使用者须严格遵守目标平台的服务条款（Terms of Service）、使用规范以及所在国家/地区的法律法规。
+3. **隐私与凭据安全**：所有账号配置（`config/accounts.json`）、本地浏览器 Profile（`~/.muse-studio/profiles/`）与生成素材均仅保存在使用者本机，本项目不会收集、上传或转发任何账号凭据与个人数据。请妥善保管本地文件，切勿将包含个人邮箱、代理或 Cookie 的敏感配置提交至公开代码仓库。
+4. **风险自担与无担保条款**：本项目按“现状”（AS-IS）提供，不附带任何明示或默示的适用性、稳定性或持续可用性担保。因使用本项目导致的任何直接或间接后果（包括但不限于因高频并发或网络环境变动触发平台风控、账号受限、配额损耗、页面改版导致失效、数据丢失以及生成内容的版权与合规责任），均由使用者自行承担，项目作者及贡献者不承担任何法律或经济责任。
+
+> **English Notice:** This project is an independent open-source tool for local MCP workflow orchestration and FFmpeg media assembly. It is not affiliated with, endorsed by, or sponsored by Meta Platforms, Inc. All credentials and browser profiles stay strictly on your local machine. The software is provided "AS IS", without warranty of any kind; users are solely responsible for complying with applicable terms of service and laws and bear all risks arising from its use.

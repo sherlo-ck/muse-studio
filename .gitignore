@@ -1,10 +1,58 @@
+# Dependencies & package manager logs
 node_modules/
-.DS_Store
-*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npm/
+
+# Sensitive local account configs, credentials, cookies & secrets
+config/accounts.json
+config/*.local.json
 .env
 .env.*
-config/accounts.json
+*.pem
+*.key
+*.cookies
+*cookies*.txt
+*cookie*.json
+*session*.json
+
+# Local runtime state, browser profiles, generated projects & logs
 projects/
 profiles/
 logs/
+assets/
+outputs/
+.muse-studio/
+.muse-slot.lock
+*.tmp
+*.log
+
+# Large generated media assets (avoid polluting git history; allow docs screenshots)
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp
+!docs/**/*.png
+!docs/**/*.jpg
+!docs/**/*.webp
+
+# Keep lockfile tracked
+!package-lock.json
+
+# OS & IDE / Editor files
+.DS_Store
+Thumbs.db
 .idea/
+.vscode/
+*.swp
+*.swo
+*~
