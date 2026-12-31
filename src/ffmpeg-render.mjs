@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { resolveBgmForMood } from "./audio-director.mjs";
 import { resolveBinary } from "./config.mjs";
+import { ALLOWED_LOOK_GRADES } from "./director-linter.mjs";
 import { formatEpisodeTag, readShotManifest, resolveEpisodePaths, resolveProjectDir, upsertShots } from "./project.mjs";
 import {
   buildSubtitlesFromManifest,
@@ -25,8 +27,21 @@ const RESOLUTION_MAP = {
   "21:9": { width: 2520, height: 1080 },
 };
 
-const ALLOWED_TRANSITIONS = new Set(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]);
+const ALLOWED_TRANSITIONS = new Set(["none", "hard_cut", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright", "j_cut"]);
 const ALLOWED_VERTICAL_BG = new Set(["blur", "black"]);
+
+function buildLookGradeFilterComplex(baseFilter, lookGrade = "none") {
+  const grade = ALLOWED_LOOK_GRADES.has(lookGrade) ? lookGrade : "none";
+  if (grade === "dreamy_warm_bloom") {
+    // Soft cinema halation/bloom + gently tamed saturation to replace harsh oversaturated AI CG contrast
+    return `[0:v]${baseFilter},split=2[vbase][vglowsrc];[vglowsrc]gblur=sigma=16,eq=brightness=0.03:saturation=0.88[vglow];[vbase][vglow]blend=all_mode=screen:all_opacity=0.14,eq=saturation=0.94:contrast=0.99[vout]`;
+  }
+  if (grade === "indie_natural") {
+    // Slightly desaturated naturalistic indie-cinema film grade
+    return `[0:v]${baseFilter},eq=saturation=0.86:contrast=1.04:brightness=-0.01[vout]`;
+  }
+  return null;
+}
 
 async function runFfmpeg(args) {
   try {
@@ -406,8 +421,11 @@ export async function renderProject({
   crf = 18,
   transition = "none",
   transitionSec = 0.4,
+  jCutLeadSec = 0.5,
+  lookGrade = "none",
   bgmPath,
-  bgmVolume = 0.18,
+  bgmMood = null,
+  bgmVolume = null,
   bgmDucking = true,
   burnSubtitles = false,
   srtPath,
@@ -422,8 +440,9 @@ export async function renderProject({
   if (!ALLOWED_TRANSITIONS.has(transition)) {
     throw new Error(`Unsupported transition "${transition}". Allowed: ${Array.from(ALLOWED_TRANSITIONS).join(", ")}`);
   }
+  const safeGlobalLook = ALLOWED_LOOK_GRADES.has(lookGrade) ? lookGrade : "none";
 
-  let resolvedClips = [];
+  let clipEntries = [];
   let effectiveAspect = aspectRatio || "9:16";
   let effectiveFps = fps || null;
   let manifestTargetFps = null;
@@ -438,15 +457,20 @@ export async function renderProject({
     if (manifest.target_fps) manifestTargetFps = manifest.target_fps;
 
     if (!clipPaths || clipPaths.length === 0) {
-      resolvedClips = manifest.shots
-        .map((s) => s.edited_clip_path || s.clip_path)
-        .filter((p) => Boolean(p) && fs.existsSync(p));
+      clipEntries = manifest.shots
+        .map((s) => {
+          const p = s.edited_clip_path || s.clip_path;
+          return p && fs.existsSync(p) ? { path: path.resolve(p), shot: s } : null;
+        })
+        .filter(Boolean);
     }
   }
 
   if (clipPaths && clipPaths.length > 0) {
-    resolvedClips = clipPaths.map((p) => path.resolve(p));
+    clipEntries = clipPaths.map((p) => ({ path: path.resolve(p), shot: null }));
   }
+
+  const resolvedClips = clipEntries.map((e) => e.path);
 
   if (resolvedClips.length === 0) {
     throw new Error("No valid video clips found to render. Ensure clips exist on disk or pass clip_paths.");
@@ -473,10 +497,12 @@ export async function renderProject({
     }
   }
 
-  const absBgm = bgmPath ? path.resolve(bgmPath) : null;
-  if (absBgm && !fs.existsSync(absBgm)) {
-    throw new Error(`BGM audio file not found: ${absBgm}`);
-  }
+  const bgmResolved = resolveBgmForMood({ bgmPath: bgmPath || null, bgmMood: bgmMood || null });
+  const absBgm = bgmResolved.path;
+  const effectiveBgmVolume =
+    bgmVolume !== undefined && bgmVolume !== null
+      ? Number(bgmVolume)
+      : Number(bgmResolved.track?.default_volume || 0.18);
 
   const dims = RESOLUTION_MAP[effectiveAspect] || RESOLUTION_MAP["9:16"];
   const targetOut = outputPath
@@ -489,29 +515,53 @@ export async function renderProject({
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-render-"));
   const normalizedClips = [];
   const clipDurations = [];
+  const clipTrimIns = [];
+  const clipHasAudio = [];
 
   try {
-    // Step 1: Normalize every clip to uniform dimensions, fps, pix_fmt, and stereo 48kHz audio
-    for (let i = 0; i < resolvedClips.length; i += 1) {
-      const src = resolvedClips[i];
+    // Step 1: Normalize every clip (including optional trim_in_sec/trim_out_sec and cinema look_grade)
+    for (let i = 0; i < clipEntries.length; i += 1) {
+      const { path: src, shot } = clipEntries[i];
       const normPath = path.join(tmpDir, `clip_${String(i).padStart(3, "0")}.mp4`);
       const withAudio = await hasAudioStream(src);
-      const vf = `scale=${dims.width}:${dims.height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=${effectiveFps},setsar=1,settb=AVTB`;
+      clipHasAudio.push(withAudio);
+      const trimIn =
+        shot && shot.trim_in_sec !== null && shot.trim_in_sec !== undefined && Number.isFinite(Number(shot.trim_in_sec)) && Number(shot.trim_in_sec) > 0
+          ? Number(shot.trim_in_sec)
+          : 0;
+      const trimOut =
+        shot && shot.trim_out_sec !== null && shot.trim_out_sec !== undefined && Number.isFinite(Number(shot.trim_out_sec)) && Number(shot.trim_out_sec) > trimIn
+          ? Number(shot.trim_out_sec)
+          : null;
+      const clipLook = shot?.look_grade && ALLOWED_LOOK_GRADES.has(shot.look_grade) ? shot.look_grade : safeGlobalLook;
+      const baseVf = `scale=${dims.width}:${dims.height}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=${effectiveFps},setsar=1,settb=AVTB`;
+      const lookComplex = buildLookGradeFilterComplex(baseVf, clipLook);
 
-      const args = ["-y", "-i", src];
+      const args = ["-y"];
+      if (trimIn > 0) {
+        args.push("-ss", trimIn.toFixed(3));
+      }
+      args.push("-i", src);
+      if (trimOut !== null) {
+        args.push("-t", Math.max(0.2, trimOut - trimIn).toFixed(3));
+      }
       if (!withAudio) {
         args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
       }
-      args.push("-vf", vf);
+      if (lookComplex) {
+        args.push("-filter_complex", lookComplex, "-map", "[vout]");
+      } else {
+        args.push("-vf", baseVf, "-map", "0:v:0");
+      }
       if (withAudio) {
         if (normalizeAudio) {
           args.push("-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000");
         } else {
           args.push("-af", "aresample=48000");
         }
-        args.push("-map", "0:v:0", "-map", "0:a:0");
+        args.push("-map", "0:a:0");
       } else {
-        args.push("-map", "0:v:0", "-map", "1:a:0", "-shortest");
+        args.push("-map", "1:a:0", "-shortest");
       }
       args.push(
         "-c:v", "libx264",
@@ -531,20 +581,36 @@ export async function renderProject({
       normalizedClips.push(normPath);
       const probed = await probeMedia(normPath);
       clipDurations.push(Number(probed?.format?.duration || 0));
+      clipTrimIns.push(trimIn);
     }
 
-    // Step 2: Concatenate clips (hard cut or smooth xfade + acrossfade)
+    // Step 2: Concatenate clips (supports hard_cut, J-Cut audio pre-lap, and xfade/acrossfade)
     const minDur = Math.min(...clipDurations);
-    const useXfade =
-      transition !== "none" &&
-      normalizedClips.length > 1 &&
-      transitionSec > 0 &&
-      minDur > transitionSec * 2.2;
+    const edgeModes = [];
+    for (let i = 0; i < normalizedClips.length - 1; i += 1) {
+      const perShotMode = clipEntries[i]?.shot?.transition_to_next;
+      const mode = perShotMode || (transition === "none" ? "hard_cut" : transition);
+      edgeModes.push(mode);
+    }
+    const hasAnyVisualXfade = edgeModes.some((m) =>
+      ["fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"].includes(m)
+    );
+    const hasAnyJCut = edgeModes.some((m) => m === "j_cut");
+    const useXfade = hasAnyVisualXfade && normalizedClips.length > 1 && transitionSec > 0 && minDur > transitionSec * 2.2;
     const effectiveTransitionSec = useXfade ? transitionSec : 0;
 
     const assembledPath = path.join(tmpDir, "assembled.mp4");
+    const clipTimeline = [];
 
-    if (useXfade) {
+    if (normalizedClips.length === 1) {
+      fs.copyFileSync(normalizedClips[0], assembledPath);
+      clipTimeline.push({
+        shot_id: clipEntries[0]?.shot?.shot_id || "shot_01",
+        trimInSec: clipTrimIns[0],
+        trimmedDuration: clipDurations[0],
+        timelineStartSec: 0,
+      });
+    } else if (useXfade) {
       const args = ["-y"];
       for (const clip of normalizedClips) {
         args.push("-i", clip);
@@ -552,15 +618,31 @@ export async function renderProject({
       const vFilters = [];
       const aFilters = [];
       let cumulative = clipDurations[0];
+      clipTimeline.push({
+        shot_id: clipEntries[0]?.shot?.shot_id || "shot_01",
+        trimInSec: clipTrimIns[0],
+        trimmedDuration: clipDurations[0],
+        timelineStartSec: 0,
+      });
       let prevV = "[0:v]";
       let prevA = "[0:a]";
 
       for (let i = 1; i < normalizedClips.length; i += 1) {
-        const offset = Math.max(0.05, cumulative - effectiveTransitionSec);
+        const edgeMode = edgeModes[i - 1];
+        const isHard = edgeMode === "hard_cut" || edgeMode === "none" || edgeMode === "j_cut" || edgeMode === "l_cut";
+        const edgeFade = isHard ? 0.04 : effectiveTransitionSec;
+        const xfadeName = isHard ? "fade" : edgeMode;
+        const offset = Math.max(0.05, cumulative - edgeFade);
         const nextV = i === normalizedClips.length - 1 ? "[vout]" : `[vx${i}]`;
         const nextA = i === normalizedClips.length - 1 ? "[aout]" : `[ax${i}]`;
-        vFilters.push(`${prevV}[${i}:v]xfade=transition=${transition}:duration=${effectiveTransitionSec.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`);
-        aFilters.push(`${prevA}[${i}:a]acrossfade=d=${effectiveTransitionSec.toFixed(3)}:c1=tri:c2=tri${nextA}`);
+        vFilters.push(`${prevV}[${i}:v]xfade=transition=${xfadeName}:duration=${edgeFade.toFixed(3)}:offset=${offset.toFixed(3)}${nextV}`);
+        aFilters.push(`${prevA}[${i}:a]acrossfade=d=${edgeFade.toFixed(3)}:c1=tri:c2=tri${nextA}`);
+        clipTimeline.push({
+          shot_id: clipEntries[i]?.shot?.shot_id || `shot_${String(i + 1).padStart(2, "0")}`,
+          trimInSec: clipTrimIns[i],
+          trimmedDuration: clipDurations[i],
+          timelineStartSec: Number(offset.toFixed(3)),
+        });
         prevV = nextV;
         prevA = nextA;
         cumulative = offset + clipDurations[i];
@@ -583,9 +665,116 @@ export async function renderProject({
         assembledPath
       );
       await runFfmpeg(args);
-    } else if (normalizedClips.length === 1) {
-      fs.copyFileSync(normalizedClips[0], assembledPath);
+    } else if (hasAnyJCut) {
+      // Lossless video hard-cut concatenation + true J-Cut audio timeline where incoming clips pre-lap by j_cut_lead_sec
+      const videoOnlyPath = path.join(tmpDir, "video_concat.mp4");
+      const listFile = path.join(tmpDir, "concat.txt");
+      const listBody = normalizedClips.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+      fs.writeFileSync(listFile, `${listBody}\n`, "utf8");
+      await runFfmpeg([
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", listFile,
+        "-an",
+        "-c:v", "copy",
+        videoOnlyPath,
+      ]);
+
+      const totalVideoDur = clipDurations.reduce((acc, d) => acc + d, 0);
+      let videoCursor = 0;
+      const audioArgs = [
+        "-y",
+        "-i", videoOnlyPath,
+        "-f", "lavfi",
+        "-t", totalVideoDur.toFixed(3),
+        "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+      ];
+      const aFilters = [];
+      const mixLabels = ["[1:a]"];
+      for (let i = 0; i < normalizedClips.length; i += 1) {
+        const prevEdge = i > 0 ? edgeModes[i - 1] : "none";
+        const requestedLead =
+          prevEdge === "j_cut"
+            ? Math.max(0.1, Math.min(1.5, Number(clipEntries[i - 1]?.shot?.j_cut_lead_sec ?? jCutLeadSec) || 0.5))
+            : 0;
+
+        let audioSourcePath = normalizedClips[i];
+        let appliedLeadSec = 0;
+        let subtitleAudioLeadSec = 0;
+
+        if (requestedLead > 0 && clipTrimIns[i] >= 0.1 && clipHasAudio[i]) {
+          // True NLE J-Cut: pull real pre-roll audio before trim_in so lip-sync stays 100% locked to the visual cut
+          const preRoll = Math.min(requestedLead, clipTrimIns[i], videoCursor);
+          const preRollAudioPath = path.join(tmpDir, `jcut_audio_${String(i).padStart(3, "0")}.m4a`);
+          const audioAf = normalizeAudio
+            ? "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"
+            : "aresample=48000";
+          await runFfmpeg([
+            "-y",
+            "-ss", Math.max(0, clipTrimIns[i] - preRoll).toFixed(3),
+            "-i", clipEntries[i].path,
+            "-t", (preRoll + clipDurations[i]).toFixed(3),
+            "-vn",
+            "-af", audioAf,
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ac", "2",
+            "-ar", "48000",
+            preRollAudioPath,
+          ]);
+          audioSourcePath = preRollAudioPath;
+          appliedLeadSec = preRoll;
+          subtitleAudioLeadSec = 0;
+        } else if (requestedLead > 0) {
+          // Source has no trim_in pre-roll: shift incoming clip audio earlier and record offset for subtitle alignment
+          appliedLeadSec = Math.min(requestedLead, videoCursor);
+          subtitleAudioLeadSec = appliedLeadSec;
+        }
+
+        clipTimeline.push({
+          shot_id: clipEntries[i]?.shot?.shot_id || `shot_${String(i + 1).padStart(2, "0")}`,
+          trimInSec: clipTrimIns[i],
+          trimmedDuration: clipDurations[i],
+          timelineStartSec: Number(videoCursor.toFixed(3)),
+          audioLeadSec: Number(subtitleAudioLeadSec.toFixed(3)),
+        });
+
+        audioArgs.push("-i", audioSourcePath);
+        const audioStartSec = Math.max(0, videoCursor - appliedLeadSec);
+        const delayMs = Math.round(audioStartSec * 1000);
+        const fadeInDur = appliedLeadSec > 0 ? Math.min(0.25, appliedLeadSec * 0.6) : 0.02;
+        const label = `[as${i}]`;
+        const fadePart = i > 0 ? `afade=t=in:st=0:d=${fadeInDur.toFixed(3)},` : "";
+        aFilters.push(`[${i + 2}:a]${fadePart}adelay=${delayMs}|${delayMs}${label}`);
+        mixLabels.push(label);
+        videoCursor += clipDurations[i];
+      }
+      aFilters.push(
+        `${mixLabels.join("")}amix=inputs=${normalizedClips.length + 1}:duration=first:normalize=0,alimiter=limit=0.95,atrim=0:${totalVideoDur.toFixed(3)}[aout]`
+      );
+      audioArgs.push(
+        "-filter_complex", aFilters.join(";"),
+        "-map", "0:v:0",
+        "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-movflags", "+faststart",
+        assembledPath
+      );
+      await runFfmpeg(audioArgs);
     } else {
+      let videoCursor = 0;
+      for (let i = 0; i < normalizedClips.length; i += 1) {
+        clipTimeline.push({
+          shot_id: clipEntries[i]?.shot?.shot_id || `shot_${String(i + 1).padStart(2, "0")}`,
+          trimInSec: clipTrimIns[i],
+          trimmedDuration: clipDurations[i],
+          timelineStartSec: Number(videoCursor.toFixed(3)),
+        });
+        videoCursor += clipDurations[i];
+      }
       const listFile = path.join(tmpDir, "concat.txt");
       const listBody = normalizedClips.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
       fs.writeFileSync(listFile, `${listBody}\n`, "utf8");
@@ -600,14 +789,20 @@ export async function renderProject({
       ]);
     }
 
-    // Step 3: Optional BGM mixing with automatic sidechain ducking under dialogue
+    // Step 3: Optional BGM mixing with natural fade-in/fade-out and automatic sidechain ducking under dialogue
     let workingVideo = assembledPath;
     if (absBgm) {
       const mixedPath = path.join(tmpDir, "mixed_bgm.mp4");
-      const clampedVol = Math.max(0.02, Math.min(1.0, Number(bgmVolume || 0.18)));
+      const assembledProbe = await probeMedia(workingVideo).catch(() => null);
+      const assembledDur = Math.max(1, Number(assembledProbe?.format?.duration || 10));
+      const fadeInSec = Math.min(1.5, assembledDur * 0.15);
+      const fadeOutSec = Math.min(2.5, assembledDur * 0.25);
+      const fadeOutStart = Math.max(0, assembledDur - fadeOutSec);
+      const clampedVol = Math.max(0.02, Math.min(1.0, effectiveBgmVolume));
+      const bgmPrep = `[1:a]volume=${clampedVol.toFixed(3)},aresample=48000,atrim=0:${assembledDur.toFixed(3)},afade=t=in:st=0:d=${fadeInSec.toFixed(2)},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutSec.toFixed(2)}[bgm]`;
       const bgmFilter = bgmDucking
-        ? `[1:a]volume=${clampedVol.toFixed(3)},aresample=48000[bgm];[0:a]asplit=2[voice][sc];[bgm][sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`
-        : `[1:a]volume=${clampedVol.toFixed(3)},aresample=48000[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`;
+        ? `${bgmPrep};[0:a]asplit=2[voice][sc];[bgm][sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`
+        : `${bgmPrep};[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`;
 
       await runFfmpeg([
         "-y",
@@ -627,7 +822,7 @@ export async function renderProject({
       workingVideo = mixedPath;
     }
 
-    // Step 4: Optional subtitle burn-in (SRT / explicit cues / auto-built from project manifest)
+    // Step 4: Optional subtitle burn-in (SRT / explicit cues / auto-built from trimmed clipTimeline)
     let subtitleResult = null;
     let resolvedCues = null;
     const shouldBurnSubs = Boolean(burnSubtitles || srtPath || (subtitleCues && subtitleCues.length > 0));
@@ -641,6 +836,7 @@ export async function renderProject({
             episode,
             transitionSec: effectiveTransitionSec,
             maxCharsPerLine: effectiveAspect === "9:16" ? 15 : 22,
+            clipTimeline,
           });
         }
       }
@@ -670,13 +866,14 @@ export async function renderProject({
           episode,
           transitionSec: effectiveTransitionSec,
           maxCharsPerLine: 15,
+          clipTimeline,
         }).catch(() => null);
       } else if (shouldBurnSubs && projectDir && effectiveAspect !== "9:16" && !subtitleCues && !srtPath) {
-        // Re-wrap dialogue lines shorter for 9:16 vertical readability
         vertCues = await buildSubtitlesFromManifest(projectDir, {
           episode,
           transitionSec: effectiveTransitionSec,
           maxCharsPerLine: 15,
+          clipTimeline,
         }).catch(() => resolvedCues);
       }
       const defaultVertOut = path.join(
@@ -707,12 +904,16 @@ export async function renderProject({
       outputPath: targetOut,
       clipCount: resolvedClips.length,
       clips: resolvedClips,
+      clipTimeline,
       aspectRatio: effectiveAspect,
       resolution: `${dims.width}x${dims.height}`,
       fps: effectiveFps,
-      transition: useXfade ? transition : "none",
+      lookGrade: safeGlobalLook,
+      transition: useXfade ? transition : hasAnyJCut ? "j_cut" : "hard_cut",
       transitionSec: effectiveTransitionSec,
       bgmMixed: Boolean(absBgm),
+      bgmSource: bgmResolved.source,
+      bgmWarning: bgmResolved.warning || null,
       subtitles: subtitleResult ? { srtPath: subtitleResult.srtPath, cueCount: subtitleResult.cueCount } : null,
       verticalSpinoff: verticalSpinoffResult,
       durationSec: Number(durationSec.toFixed(2)),

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import { dubShotDialogue, listBgmTracks, registerBgmTrack } from "./audio-director.mjs";
 import { addSlotConfig, listSlotIds, removeSlotConfig, updateConcurrencyConfig } from "./config.mjs";
+import { lintStoryboardManifest } from "./director-linter.mjs";
 import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { listConfiguredProviders } from "./providers/router.mjs";
 import { upscaleVideo } from "./upscale-colab.mjs";
 import { generateVoiceover, remuxAudioToVideo } from "./voiceover.mjs";
 import {
@@ -12,7 +15,7 @@ import {
   syncMistakesToMuseSlot,
 } from "./muse-driver.mjs";
 import { listMistakes } from "./mistake-book.mjs";
-import { initProject, listProjects } from "./project.mjs";
+import { initProject, listProjects, upsertShots } from "./project.mjs";
 import { buildSubtitlesFromManifest, burnSubtitlesToVideo, inspectClipContactSheet, parseSrtFile } from "./subtitle-engine.mjs";
 
 const [, , cmd, ...args] = process.argv;
@@ -34,7 +37,11 @@ Usage:
   node src/cli.mjs extract-frame <video.mp4> [out.png]
   node src/cli.mjs inspect <video.mp4> [qc_sheet.png]
   node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]
-  node src/cli.mjs render <project-name> [output.mp4] [--transition fade] [--bgm music.mp3] [--subtitles] [--vertical]
+  node src/cli.mjs lint <project-name> [--episode 1] [--with-bgm] [--fix]
+  node src/cli.mjs bgm list [mood] | bgm register <file.mp3> --mood <mood> [--id name] [--title title]
+  node src/cli.mjs providers
+  node src/cli.mjs dub <project-name> <shot-id> [--char id] [--text "台词"] [--control "..."] [--start 0] [--backend local|colab]
+  node src/cli.mjs render <project-name> [output.mp4] [--transition hard_cut|j_cut|fade] [--look dreamy_warm_bloom|indie_natural] [--bgm music.mp3|--bgm-mood nostalgic_warm_piano] [--subtitles] [--vertical]
   node src/cli.mjs vertical <video.mp4> [out.mp4] [--bg blur|black] [--title "剧名"] [--subtitle "第一集"] [--srt file.srt]
   node src/cli.mjs upscale <video.mp4> [out.mp4] [--preset live|anime] [--scale 2|4] [--height 1080|2160] [--backend colab|local] [--gpu T4]
   node src/cli.mjs voiceover --text "台词" [out.wav] [--control "年轻女声，四川话"] [--ref voice.wav] [--backend local|colab] [--remux video.mp4]
@@ -42,7 +49,7 @@ Usage:
 `);
 }
 
-const BOOL_FLAGS = new Set(["--visible", "--force", "--subtitles", "--vertical", "--mix", "--no-timestamps"]);
+const BOOL_FLAGS = new Set(["--visible", "--force", "--subtitles", "--vertical", "--mix", "--no-timestamps", "--with-bgm", "--fix"]);
 
 function findFirstPositional(list) {
   for (let i = 0; i < list.length; i += 1) {
@@ -217,11 +224,89 @@ async function main() {
     return;
   }
 
+  if (cmd === "lint") {
+    const project = args[0];
+    if (!project) throw new Error("Usage: lint <project-name> [--episode 1] [--with-bgm] [--fix|--auto-fix]");
+    const episode = Number(parseFlag(args, "--episode") || 1);
+    const autoFix = args.includes("--fix") || args.includes("--auto-fix");
+    const hasUnifiedBgm = args.includes("--with-bgm") || (autoFix && !args.includes("--no-bgm"));
+    const report = lintStoryboardManifest(project, { episode, hasUnifiedBgm, autoFix });
+    if (autoFix && report.patchedShots.length > 0) {
+      await upsertShots(project, { episode, shots: report.patchedShots });
+    }
+    console.log(JSON.stringify({ ...report, persistedFixes: autoFix ? report.patchedShots.length : 0 }, null, 2));
+    return;
+  }
+
+  if (cmd === "bgm") {
+    const sub = args[0] || "list";
+    if (sub === "list") {
+      console.log(JSON.stringify(listBgmTracks({ mood: args[1] || null }), null, 2));
+      return;
+    }
+    if (sub === "register" || sub === "add") {
+      const filePath = args[1];
+      if (!filePath) throw new Error("Usage: bgm add|register <file.mp3> --mood <mood> [--id name] [--title title] [--vol 0.18]");
+      const volRaw = parseFlag(args, "--vol");
+      const bpmRaw = parseFlag(args, "--bpm");
+      const climaxRaw = parseFlag(args, "--climax");
+      console.log(
+        JSON.stringify(
+          await registerBgmTrack({
+            id: parseFlag(args, "--id") || undefined,
+            filePath,
+            mood: parseFlag(args, "--mood") || "nostalgic_warm_piano",
+            title: parseFlag(args, "--title") || "",
+            bpm: bpmRaw !== null ? Number(bpmRaw) : null,
+            climaxSec: climaxRaw !== null ? Number(climaxRaw) : null,
+            defaultVolume: volRaw !== null ? Number(volRaw) : 0.18,
+          }),
+          null,
+          2
+        )
+      );
+      return;
+    }
+    throw new Error(`Unknown bgm subcommand: ${sub}`);
+  }
+
+  if (cmd === "providers") {
+    console.log(JSON.stringify(listConfiguredProviders(), null, 2));
+    return;
+  }
+
+  if (cmd === "dub") {
+    const project = args[0];
+    const shotId = args[1];
+    if (!project || !shotId) throw new Error("Usage: dub <project-name> <shot-id> [--char|--character id] [--text ...] [--control|--emotion ...] [--start 0]");
+    console.log(
+      JSON.stringify(
+        await dubShotDialogue({
+          project,
+          episode: Number(parseFlag(args, "--episode") || 1),
+          shotId,
+          characterId: parseFlag(args, "--char") || parseFlag(args, "--character") || null,
+          text: parseFlag(args, "--text") || null,
+          control: parseFlag(args, "--control") || parseFlag(args, "--emotion") || null,
+          referenceAudio: parseFlag(args, "--ref") || null,
+          startSec: Number(parseFlag(args, "--start") || 0),
+          backend: parseFlag(args, "--backend") || "local",
+        }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
   if (cmd === "render") {
     const project = args[0];
     const outputPath = args[1] && !args[1].startsWith("--") ? args[1] : undefined;
     const transition = parseFlag(args, "--transition") || "none";
+    const jCutLeadRaw = parseFlag(args, "--jcut");
+    const lookGrade = parseFlag(args, "--look") || "none";
     const bgmPath = parseFlag(args, "--bgm") || undefined;
+    const bgmMood = parseFlag(args, "--bgm-mood") || undefined;
     const burnSubtitles = args.includes("--subtitles");
     const exportVertical = args.includes("--vertical");
     const verticalBgStyle = parseFlag(args, "--bg") || "blur";
@@ -234,7 +319,10 @@ async function main() {
           project,
           outputPath,
           transition,
-          bgmPath,
+          jCutLeadSec: jCutLeadRaw !== null ? Number(jCutLeadRaw) : 0.5,
+          lookGrade,
+          bgmPath: bgmPath && !bgmPath.startsWith("--") ? bgmPath : undefined,
+          bgmMood,
           burnSubtitles,
           exportVerticalSpinoff: exportVertical,
           verticalBgStyle,
