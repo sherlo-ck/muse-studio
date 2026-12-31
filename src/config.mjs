@@ -65,7 +65,14 @@ export function writeJsonAtomic(filePath, data, { mode } = {}) {
 }
 
 export function resolveBinary(name) {
-  for (const dir of ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]) {
+  const home = os.homedir();
+  for (const dir of [
+    path.join(home, ".muse-studio", "venvs", "voxcpm", "bin"),
+    path.join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+  ]) {
     const candidate = path.join(dir, name);
     if (fs.existsSync(candidate)) return candidate;
   }

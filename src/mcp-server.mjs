@@ -14,6 +14,8 @@ import {
   updateSlotConfig,
 } from "./config.mjs";
 import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { upscaleVideo } from "./upscale-colab.mjs";
+import { generateVoiceover, remuxAudioToVideo } from "./voiceover.mjs";
 import { runEpisodePipeline } from "./episode-pipeline.mjs";
 import {
   checkSlotSession,
@@ -1282,6 +1284,177 @@ server.registerTool(
       cues,
       srtPath: srt_path || null,
       crf,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 25. Upscale 720p video to 1080p/2K/4K via Colab Real-ESRGAN GPU or local FFmpeg fallback
+server.registerTool(
+  "studio_upscale_video",
+  {
+    title: "Upscale Video to 1080p/2K/4K (Colab Real-ESRGAN / Local)",
+    description:
+      "Upscale 720p Muse Video 2 clips or full episodes to 1080p/2K/4K while preserving original audio untouched. Supports `preset: 'live'` (realesr-general-x4v3 for live-action/UGC/short drama) and `preset: 'anime'` (realesr-animevideov3 for comic-drama/anime) on Google Colab T4 GPU (auto-stops VM in finally), plus offline `backend: 'local'` FFmpeg Lanczos+CAS sharpening fallback.",
+    inputSchema: {
+      video_path: z.string().min(1),
+      output_path: z.string().optional(),
+      preset: z.enum(["live", "anime"]).optional().default("live"),
+      scale: z.union([z.literal(2), z.literal(4)]).optional().default(2),
+      target_height: z.number().int().min(720).max(2160).optional(),
+      denoise_strength: z.number().min(0).max(1).optional(),
+      tile: z.number().int().min(0).max(1024).optional().default(400),
+      gpu: z.enum(["T4", "L4", "A100", "H100"]).optional().default("T4"),
+      backend: z.enum(["colab", "local"]).optional().default("colab"),
+      auth_mode: z.enum(["oauth2", "adc"]).optional().default("oauth2"),
+      crf: z.number().int().min(12).max(28).optional().default(18),
+    },
+  },
+  async ({
+    video_path,
+    output_path,
+    preset,
+    scale,
+    target_height,
+    denoise_strength,
+    tile,
+    gpu,
+    backend,
+    auth_mode,
+    crf,
+  }) => {
+    const res = await upscaleVideo({
+      videoPath: video_path,
+      outputPath: output_path || null,
+      preset,
+      scale,
+      targetHeight: target_height || null,
+      denoiseStrength: denoise_strength,
+      tile,
+      gpu,
+      backend,
+      authMode: auth_mode,
+      crf,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 26. Generate 48kHz Voiceover & Dialects via VoxCPM2 (Local MPS or Colab T4) + Optional Remux
+server.registerTool(
+  "studio_voiceover",
+  {
+    title: "Generate 48kHz Voiceover & SRT Timestamps (VoxCPM2)",
+    description:
+      "Synthesize expressive 48kHz speech in 30 languages + 9 Chinese dialects (voice design or controllable voice cloning) with OpenBMB VoxCPM2 and export synced .timestamps.json + .srt subtitles. Runs locally on Apple Silicon MPS (`backend: 'local'`) or on remote Colab T4 GPU (`backend: 'colab'`). Optionally remuxes the 48kHz voiceover directly onto a video with zero video re-encoding.",
+    inputSchema: {
+      text: z.string().min(1),
+      output_path: z.string().optional(),
+      mode: z.enum(["auto", "design", "clone"]).optional().default("auto"),
+      control: z.string().optional().default("").describe("Voice design / style instruction (e.g. '年轻女性，四川话，语速轻快，带笑意')"),
+      reference_audio: z.string().optional().describe("10-12s clean reference WAV for voice cloning"),
+      prompt_audio: z.string().optional().describe("Optional continuation prompt WAV (requires prompt_text)"),
+      prompt_text: z.string().optional().default(""),
+      cfg_value: z.number().min(0.1).max(10).optional().default(2.0),
+      inference_timesteps: z.number().int().min(1).max(50).optional().default(10),
+      seed: z.number().int().optional(),
+      timestamps: z.boolean().optional().default(true),
+      timestamp_level: z.enum(["segment", "word", "char"]).optional().default("word"),
+      timestamp_language: z.string().optional().default("zh"),
+      backend: z.enum(["local", "colab"]).optional().default("local"),
+      device: z.enum(["auto", "mps", "cpu", "cuda"]).optional().default("auto"),
+      gpu: z.enum(["T4", "L4", "A100"]).optional().default("T4"),
+      auth_mode: z.enum(["oauth2", "adc"]).optional().default("oauth2"),
+      remux_to_video_path: z.string().optional(),
+      remux_output_path: z.string().optional(),
+      mix_original_audio: z.boolean().optional().default(false),
+      original_audio_volume: z.number().min(0).max(2).optional().default(0.25),
+    },
+  },
+  async ({
+    text,
+    output_path,
+    mode,
+    control,
+    reference_audio,
+    prompt_audio,
+    prompt_text,
+    cfg_value,
+    inference_timesteps,
+    seed,
+    timestamps,
+    timestamp_level,
+    timestamp_language,
+    backend,
+    device,
+    gpu,
+    auth_mode,
+    remux_to_video_path,
+    remux_output_path,
+    mix_original_audio,
+    original_audio_volume,
+  }) => {
+    const res = await generateVoiceover({
+      text,
+      outputPath: output_path || null,
+      mode,
+      control,
+      referenceAudio: reference_audio || null,
+      promptAudio: prompt_audio || null,
+      promptText: prompt_text || "",
+      cfgValue: cfg_value,
+      inferenceTimesteps: inference_timesteps,
+      seed: seed ?? null,
+      timestamps,
+      timestampLevel: timestamp_level,
+      timestampLanguage: timestamp_language,
+      backend,
+      device,
+      gpu,
+      authMode: auth_mode,
+      remuxToVideoPath: remux_to_video_path || null,
+      remuxOutputPath: remux_output_path || null,
+      mixOriginalAudio: mix_original_audio,
+      originalAudioVolume: original_audio_volume,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 27. Lossless Audio Remux / Ambience Mixing onto Video (`-c:v copy`)
+server.registerTool(
+  "studio_remux_audio",
+  {
+    title: "Remux High-Fidelity Audio onto Video (Zero Video Re-encode)",
+    description:
+      "Replace or mix a high-fidelity WAV/MP3 voiceover or original soundtrack onto an MP4 video using `-c:v copy` (zero visual generation loss, 48kHz AAC 256kbps + optional -14 LUFS loudness normalization).",
+    inputSchema: {
+      video_path: z.string().min(1),
+      audio_path: z.string().min(1),
+      output_path: z.string().optional(),
+      mix_original: z.boolean().optional().default(false),
+      original_volume: z.number().min(0).max(2).optional().default(0.25),
+      voice_volume: z.number().min(0.1).max(3).optional().default(1.0),
+      normalize_loudness: z.boolean().optional().default(true),
+    },
+  },
+  async ({
+    video_path,
+    audio_path,
+    output_path,
+    mix_original,
+    original_volume,
+    voice_volume,
+    normalize_loudness,
+  }) => {
+    const res = await remuxAudioToVideo({
+      videoPath: video_path,
+      audioPath: audio_path,
+      outputPath: output_path || null,
+      mixOriginal: mix_original,
+      originalVolume: original_volume,
+      voiceVolume: voice_volume,
+      normalizeLoudness: normalize_loudness,
     });
     return jsonResult(res);
   }

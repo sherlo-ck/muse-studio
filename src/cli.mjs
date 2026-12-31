@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { addSlotConfig, listSlotIds, removeSlotConfig, updateConcurrencyConfig } from "./config.mjs";
 import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { upscaleVideo } from "./upscale-colab.mjs";
+import { generateVoiceover, remuxAudioToVideo } from "./voiceover.mjs";
 import {
   checkSlotSession,
   dispatchToSlot,
@@ -34,13 +36,33 @@ Usage:
   node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]
   node src/cli.mjs render <project-name> [output.mp4] [--transition fade] [--bgm music.mp3] [--subtitles] [--vertical]
   node src/cli.mjs vertical <video.mp4> [out.mp4] [--bg blur|black] [--title "剧名"] [--subtitle "第一集"] [--srt file.srt]
+  node src/cli.mjs upscale <video.mp4> [out.mp4] [--preset live|anime] [--scale 2|4] [--height 1080|2160] [--backend colab|local] [--gpu T4]
+  node src/cli.mjs voiceover --text "台词" [out.wav] [--control "年轻女声，四川话"] [--ref voice.wav] [--backend local|colab] [--remux video.mp4]
+  node src/cli.mjs remux-audio <video.mp4> <audio.wav> [out.mp4] [--mix] [--orig-vol 0.25]
 `);
+}
+
+const BOOL_FLAGS = new Set(["--visible", "--force", "--subtitles", "--vertical", "--mix", "--no-timestamps"]);
+
+function findFirstPositional(list) {
+  for (let i = 0; i < list.length; i += 1) {
+    const token = list[i];
+    if (token.startsWith("--")) {
+      if (!BOOL_FLAGS.has(token)) {
+        i += 1; // skip value of value-taking flag
+      }
+      continue;
+    }
+    return token;
+  }
+  return null;
 }
 
 function parseFlag(list, name) {
   const idx = list.indexOf(name);
   if (idx === -1) return null;
-  return list[idx + 1] || null;
+  const val = list[idx + 1];
+  return val !== undefined ? val : null;
 }
 
 async function main() {
@@ -237,6 +259,86 @@ async function main() {
     console.log(
       JSON.stringify(
         await exportVerticalSpinoff({ videoPath: video, outputPath: out, bgStyle, title, subtitle, srtPath }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "upscale") {
+    const video = args[0];
+    const out = args[1] && !args[1].startsWith("--") ? args[1] : null;
+    const preset = parseFlag(args, "--preset") || "live";
+    const scale = Number(parseFlag(args, "--scale") || 2);
+    const heightRaw = parseFlag(args, "--height");
+    const targetHeight = heightRaw ? Number(heightRaw) : null;
+    const backend = parseFlag(args, "--backend") || "colab";
+    const gpu = parseFlag(args, "--gpu") || "T4";
+    const authMode = parseFlag(args, "--auth") || "oauth2";
+    if (!video) throw new Error("Usage: upscale <video.mp4> [out.mp4] [--preset live|anime] [--scale 2|4] [--height 1080|2160] [--backend colab|local]");
+    console.log(
+      JSON.stringify(
+        await upscaleVideo({ videoPath: video, outputPath: out, preset, scale, targetHeight, backend, gpu, authMode }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "voiceover") {
+    const text = parseFlag(args, "--text");
+    const positionalOut = findFirstPositional(args);
+    const out = parseFlag(args, "--out") || positionalOut || null;
+    const control = parseFlag(args, "--control") || "";
+    const referenceAudio = parseFlag(args, "--ref") || null;
+    const promptAudio = parseFlag(args, "--prompt-audio") || null;
+    const promptText = parseFlag(args, "--prompt-text") || "";
+    const backend = parseFlag(args, "--backend") || "local";
+    const gpu = parseFlag(args, "--gpu") || "T4";
+    const remuxToVideoPath = parseFlag(args, "--remux") || null;
+    const mixOriginalAudio = args.includes("--mix");
+    const timestamps = !args.includes("--no-timestamps");
+    if (!text) throw new Error('Usage: voiceover --text "台词" [out.wav] [--control "..."] [--ref voice.wav] [--backend local|colab] [--remux video.mp4]');
+    console.log(
+      JSON.stringify(
+        await generateVoiceover({
+          text,
+          outputPath: out,
+          control,
+          referenceAudio,
+          promptAudio,
+          promptText,
+          backend,
+          gpu,
+          timestamps,
+          remuxToVideoPath,
+          mixOriginalAudio,
+        }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "remux-audio") {
+    const video = args[0];
+    const audio = args[1];
+    const out = args[2] && !args[2].startsWith("--") ? args[2] : null;
+    const mixOriginal = args.includes("--mix");
+    const origVolRaw = parseFlag(args, "--orig-vol");
+    if (!video || !audio) throw new Error("Usage: remux-audio <video.mp4> <audio.wav> [out.mp4] [--mix] [--orig-vol 0.25]");
+    console.log(
+      JSON.stringify(
+        await remuxAudioToVideo({
+          videoPath: video,
+          audioPath: audio,
+          outputPath: out,
+          mixOriginal,
+          originalVolume: origVolRaw !== null ? Number(origVolRaw) : 0.25,
+        }),
         null,
         2
       )

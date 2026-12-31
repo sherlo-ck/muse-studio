@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import {
@@ -719,6 +720,7 @@ export async function loginSlotInteractive(slotId) {
       });
       return { slotId, email: slotCfg.email, profileDir: slotCfg.profileDir, loggedIn };
     } finally {
+      asciiUpload.cleanup();
       await context.close().catch(() => {});
     }
   });
@@ -799,9 +801,51 @@ export async function checkSlotSession(slotId, { visible = false, resolvePermiss
         screenshotPath,
       };
     } finally {
+      asciiUpload.cleanup();
       await context.close().catch(() => {});
     }
   });
+}
+
+const SAFE_ASCII_BASENAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Meta Muse rejects uploaded attachments whose filenames contain non-ASCII (e.g. CJK) characters with HTTP 400.
+ * Stage any non-ASCII attachment under a temporary pure-ASCII alias while leaving original files untouched.
+ */
+export function prepareAsciiUploadPaths(absPaths = []) {
+  let stageDir = null;
+  const uploadPaths = absPaths.map((abs, idx) => {
+    const base = path.basename(abs);
+    if (SAFE_ASCII_BASENAME_RE.test(base)) {
+      return abs;
+    }
+    if (!stageDir) {
+      stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-upload-"));
+    }
+    const rawExt = path.extname(base).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
+    const stem = path
+      .basename(base, path.extname(base))
+      .replace(/[^a-zA-Z0-9_-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 32) || "ref";
+    const alias = path.join(stageDir, `att_${String(idx + 1).padStart(2, "0")}_${stem}${rawExt}`);
+    try {
+      fs.linkSync(abs, alias);
+    } catch {
+      fs.copyFileSync(abs, alias);
+    }
+    return alias;
+  });
+  return {
+    uploadPaths,
+    staged: Boolean(stageDir),
+    cleanup: () => {
+      if (stageDir) {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      }
+    },
+  };
 }
 
 /**
@@ -878,6 +922,7 @@ export async function dispatchToSlot({
     const context = await launchSlotContext(slotCfg, { visible });
     const screenshotPath = path.join(slotCfg.logsRoot, `${safePrefix}_${Date.now()}_final.png`);
     const capturedResponses = [];
+    const asciiUpload = prepareAsciiUploadPaths(absAttachments);
 
     try {
       const page = context.pages()[0] || (await context.newPage());
@@ -940,13 +985,13 @@ export async function dispatchToSlot({
         throw new Error(`[${slotId}] Could not locate Muse message input box. Screenshot saved: ${screenshotPath}`);
       }
 
-      // Upload attachments FIRST, then snapshot baseline media so uploaded reference previews are never mistaken for AI outputs.
-      if (absAttachments.length > 0) {
+      // Upload attachments FIRST (with ASCII-safe filenames), then snapshot baseline media so uploaded reference previews are never mistaken for AI outputs.
+      if (asciiUpload.uploadPaths.length > 0) {
         let uploaded = false;
         for (const sel of selectors.file_inputs) {
           const input = page.locator(sel).first();
           if ((await input.count()) > 0) {
-            await input.setInputFiles(absAttachments);
+            await input.setInputFiles(asciiUpload.uploadPaths);
             uploaded = true;
             break;
           }
@@ -955,13 +1000,13 @@ export async function dispatchToSlot({
           const attachBtn = await findFirstVisible(page, selectors.attach_buttons, 4000);
           if (!attachBtn) {
             await page.screenshot({ path: screenshotPath }).catch(() => {});
-            throw new Error(`[${slotId}] Could not locate file input or attach button for ${absAttachments.length} attachment(s).`);
+            throw new Error(`[${slotId}] Could not locate file input or attach button for ${asciiUpload.uploadPaths.length} attachment(s).`);
           }
           const [chooser] = await Promise.all([
             page.waitForEvent("filechooser", { timeout: 10000 }),
             attachBtn.locator.click(),
           ]);
-          await chooser.setFiles(absAttachments);
+          await chooser.setFiles(asciiUpload.uploadPaths);
         }
         await page.waitForTimeout(2500);
       }
@@ -1176,6 +1221,7 @@ export async function dispatchToSlot({
       });
       throw err;
     } finally {
+      asciiUpload.cleanup();
       await context.close().catch(() => {});
     }
       },

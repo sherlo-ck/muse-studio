@@ -64,6 +64,9 @@ node src/cli.mjs remove-slot muse4
 * **Muse 错题集记忆引擎 (`studio_record_mistake` / `studio_list_mistakes` / `studio_sync_mistakes_to_muse`)**：把每次质检发现的穿帮沉淀为结构化英文铁律（全局 `~/.muse-studio/muse-mistake-book.json` + 项目级 `mistake-book.json`），每次派发自动检索集成进 Prompt，并支持纯文本串行同步进各 Muse 账号原生「记忆」。
 * **安全区中文字幕与原生帧率合片 (`studio_subtitle` / `studio_render`)**：按核定 `dialogue_cues` 或本地人声活跃窗对齐台词，无头 Chrome 渲染透明描边 PNG 叠烧避开竖屏底部遮挡区；默认保留源片 `24fps`、标准 `BT.709`、支持 `xfade` 转场与 BGM `sidechaincompress` 人声闪避混音。
 * **横屏一鱼两吃：免费派生 9:16 竖屏衍生版 (`studio_export_vertical` / `studio_run_episode` 开启 `export_vertical_spinoff: true`)**：拍 `16:9` 横屏正片时，本地 FFmpeg 0 额度同步衍生 `1080×1920` 竖屏版（中间完整无裁切高清 16:9 原画 + 上下实时高斯模糊/纯黑背景 + 顶部大字剧名标题 + 画面正下方安全区对齐中文字幕），一份素材同时适配 B站/YouTube 横屏与抖音/小红书竖屏信息流。
+* **末尾多帧择优尾帧提取 (`extractLastFrame`)**：自动抽取末尾窗口 5 帧并经 FFmpeg `blurdetect` 与亮度体检，优先挑选最锐利、无运镜拖影的非黑帧作为下一镜接力锚点。
+* **720P 升 1080P/4K 画质超分 (`studio_upscale_video` / `cli.mjs upscale`)**：通过 `google-colab-cli` 自动调度 Colab GPU 运行 Real-ESRGAN（真人 `live` -> `realesr-general-x4v3`、漫剧 `anime` -> `realesr-animevideov3`，完成后自动停机释放算力），离线支持本地 FFmpeg Lanczos + CAS 锐化保底。
+* **VoxCPM2 48kHz 配音与无损回灌 (`studio_voiceover` / `studio_remux_audio`)**：支持 30 语种 + 9 种中文方言、音色设计、可控声音克隆与 `stable-ts` 词级字幕时间戳（本地 Apple Silicon MPS 与远端 Colab T4 双后端），并通过 `-c:v copy` 无损回灌视频音轨。
 * **爆款封面生成 (`muse1_cover`)**：自动路由至 `character_modeling` 槽位调用 Muse Image 2 结合主角参考图与大字标题排版输出各集封面。
 
 ```bash
@@ -72,6 +75,8 @@ node src/cli.mjs mistakes list
 node src/cli.mjs mistakes sync all
 node src/cli.mjs inspect ./clip.mp4
 node src/cli.mjs render my-drama --transition fade --bgm ./bgm.mp3 --subtitles
+node src/cli.mjs upscale ./ep01_full.mp4 --preset live --scale 2 --backend colab
+node src/cli.mjs voiceover --text "这是一段四川话旁白" --control "年轻男声，四川话，语速轻快" --backend local
 ```
 
 ## 五、调试模式

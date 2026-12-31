@@ -64,10 +64,75 @@ export async function probeMedia(filePath) {
   return JSON.parse(stdout);
 }
 
+async function measureFrameBlurScore(imagePath) {
+  try {
+    const { stderr } = await runFfmpeg([
+      "-hide_banner",
+      "-i", imagePath,
+      "-vf", "blurdetect",
+      "-f", "null",
+      "-",
+    ]);
+    const match = stderr.match(/blur\s+mean:\s*([0-9]+(?:\.[0-9]+)?)/i);
+    if (match) {
+      return Number(match[1]);
+    }
+  } catch {
+    // Fallback below if blurdetect is unavailable
+  }
+  return null;
+}
+
+async function measureFrameEdgeSharpness(imagePath) {
+  try {
+    const { stdout, stderr } = await runFfmpeg([
+      "-hide_banner",
+      "-i", imagePath,
+      "-vf", "convolution=0 1 0 1 -4 1 0 1 0:0 1 0 1 -4 1 0 1 0:0 1 0 1 -4 1 0 1 0:0 1 0 1 -4 1 0 1 0,signalstats,metadata=print:file=-",
+      "-f", "null",
+      "-",
+    ]);
+    const combined = `${stdout || ""}\n${stderr || ""}`;
+    const match = combined.match(/lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)/i);
+    if (match) {
+      return Number(match[1]);
+    }
+  } catch {
+    // Ignore fallback failure
+  }
+  return null;
+}
+
+async function measureFrameLumaMean(imagePath) {
+  try {
+    const { stdout, stderr } = await runFfmpeg([
+      "-hide_banner",
+      "-i", imagePath,
+      "-vf", "signalstats,metadata=print:file=-",
+      "-f", "null",
+      "-",
+    ]);
+    const combined = `${stdout || ""}\n${stderr || ""}`;
+    const match = combined.match(/lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)/i);
+    if (match) {
+      return Number(match[1]);
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
 /**
- * Extract the exact last frame of a video clip for Muse Video 2 clip continuation.
+ * Extract the sharpest non-black frame from the final tail window of a video clip
+ * (inspired by multi-frame tail auditing) for cleaner Muse Video 2 clip continuation.
+ * Falls back cleanly to exact last-frame extraction if needed or when `smartSelect: false`.
  */
-export async function extractLastFrame(videoPath, outputImagePath) {
+export async function extractLastFrame(
+  videoPath,
+  outputImagePath,
+  { smartSelect = true, tailWindowSec = 0.45, candidateCount = 5 } = {}
+) {
   const absVideo = path.resolve(videoPath);
   if (!fs.existsSync(absVideo)) {
     throw new Error(`Video not found: ${absVideo}`);
@@ -76,6 +141,91 @@ export async function extractLastFrame(videoPath, outputImagePath) {
     ? path.resolve(outputImagePath)
     : path.join(path.dirname(absVideo), `${path.basename(absVideo, path.extname(absVideo))}_last_frame.png`);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  if (smartSelect) {
+    const probed = await probeMedia(absVideo).catch(() => null);
+    const duration = Number(probed?.format?.duration || 0);
+    if (duration > 0.35) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-tailframe-"));
+      try {
+        const safeCount = Math.max(2, Math.min(8, Number(candidateCount) || 5));
+        const windowLen = Math.min(Math.max(0.16, Number(tailWindowSec) || 0.45), duration * 0.3);
+        const startTs = Math.max(0, duration - windowLen);
+        const endTs = Math.max(startTs, duration - 0.04);
+        const candidates = [];
+
+        for (let i = 0; i < safeCount; i += 1) {
+          const ratio = safeCount === 1 ? 1 : i / (safeCount - 1);
+          const ts = startTs + (endTs - startTs) * ratio;
+          const candPath = path.join(tmpDir, `tail_${i}.png`);
+          try {
+            await runFfmpeg([
+              "-y",
+              "-ss", ts.toFixed(3),
+              "-i", absVideo,
+              "-frames:v", "1",
+              "-q:v", "2",
+              candPath,
+            ]);
+            if (fs.existsSync(candPath) && fs.statSync(candPath).size > 0) {
+              const bytes = fs.statSync(candPath).size;
+              const blur = await measureFrameBlurScore(candPath);
+              const luma = await measureFrameLumaMean(candPath);
+              const edge = blur === null ? await measureFrameEdgeSharpness(candPath) : null;
+              candidates.push({
+                index: i,
+                tsSec: Number(ts.toFixed(3)),
+                path: candPath,
+                bytes,
+                blur,
+                edge,
+                luma,
+                isNearBlack: luma !== null && luma < 12,
+              });
+            }
+          } catch {
+            // Skip unreadable seek point
+          }
+        }
+
+        if (candidates.length > 0) {
+          const nonBlack = candidates.filter((c) => !c.isNearBlack);
+          const textured = nonBlack.filter((c) => c.blur === null || c.blur > 0.001);
+          const pool = textured.length > 0 ? textured : nonBlack.length > 0 ? nonBlack : candidates;
+
+          // Score candidates: prefer lower positive blurdetect score (sharper), with slight recency tie-break
+          pool.sort((a, b) => {
+            const validBlurA = a.blur !== null && a.blur > 0.001;
+            const validBlurB = b.blur !== null && b.blur > 0.001;
+            if (validBlurA && validBlurB) {
+              const scoreA = a.blur - a.index * 0.02;
+              const scoreB = b.blur - b.index * 0.02;
+              return scoreA - scoreB;
+            }
+            if (a.edge !== null && b.edge !== null) {
+              return b.edge - a.edge;
+            }
+            return b.bytes - a.bytes;
+          });
+
+          const best = pool[0];
+          fs.copyFileSync(best.path, outPath);
+          return {
+            videoPath: absVideo,
+            framePath: outPath,
+            bytes: fs.statSync(outPath).size,
+            strategy: "sharpest_tail_frame",
+            candidatesEvaluated: candidates.length,
+            selectedTimestampSec: best.tsSec,
+            blurScore: best.blur,
+            lumaMean: best.luma,
+          };
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  }
 
   const attempts = [
     ["-y", "-sseof", "-0.1", "-i", absVideo, "-update", "1", "-frames:v", "1", "-q:v", "2", outPath],
@@ -92,6 +242,7 @@ export async function extractLastFrame(videoPath, outputImagePath) {
           videoPath: absVideo,
           framePath: outPath,
           bytes: fs.statSync(outPath).size,
+          strategy: "fallback_eof_frame",
         };
       }
     } catch (err) {
