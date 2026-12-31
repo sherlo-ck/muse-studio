@@ -91,6 +91,7 @@ export async function runEpisodePipeline({
   let skippedCount = 0;
   let failedCount = 0;
   let busyRetriesTotal = 0;
+  const exhaustedSlots = new Set();
 
   for (const shot of manifest.shots) {
     const existingClip = shot.edited_clip_path || shot.clip_path;
@@ -197,6 +198,7 @@ export async function runEpisodePipeline({
 
     for (let attemptIdx = 0; attemptIdx < slotPlan.length; attemptIdx += 1) {
       usedSlot = slotPlan[attemptIdx];
+      if (exhaustedSlots.has(usedSlot)) continue;
       attempts += 1;
       if (attemptIdx > 0) busyRetriesTotal += 1;
 
@@ -216,6 +218,10 @@ export async function runEpisodePipeline({
         finalResult = res;
         videoFile = res.savedFiles.find((f) => f.kind === "video") || null;
         if (videoFile) break;
+        if (res.quotaExceeded) {
+          exhaustedSlots.add(usedSlot);
+          continue;
+        }
         if (!res.serviceBusy) break;
       } catch (err) {
         lastErr = err.message;

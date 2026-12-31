@@ -548,8 +548,20 @@ async function snapshotDomMedia(page) {
       const src = img.currentSrc || img.src || "";
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
+      const r = img.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const parentBtn = img.closest("button");
+      const parentAria = parentBtn?.getAttribute("aria-label") || "";
+      const isGeneratedBtn = /打开生成的图片|Open generated image/i.test(parentAria);
       if (src && (w >= 320 || h >= 320)) {
-        items.push({ kind: "image", url: src, width: w, height: h });
+        items.push({
+          kind: "image",
+          url: src,
+          width: w,
+          height: h,
+          leftRatio: Number((r.left / vw).toFixed(3)),
+          isGeneratedBtn,
+        });
       }
     }
     for (const a of document.querySelectorAll("a[download], a[href*='.mp4'], a[href*='.png'], a[href*='.jpg'], a[href*='.webp']")) {
@@ -681,6 +693,130 @@ async function downloadMediaFromContext(context, page, url, outDir, prefix, fall
     bytes: buffer.length,
     sourceUrl: url.startsWith("blob:") ? "blob:(captured)" : url,
   };
+}
+
+/**
+ * Muse renders low-res thumbnails (~498x280) inline in the chat stream and loads the true full-resolution
+ * asset (~2048x1152) only when the image lightbox is opened. Click the thumbnail, download the full-res
+ * blob while the lightbox stays open (before revokeObjectURL), then close the lightbox.
+ */
+async function downloadImagePreferFullRes(context, page, item, outDir, prefix) {
+  let targetUrl = item.url;
+  let openedLightbox = false;
+
+  if (item.kind === "image" && (item.width || 0) < 960) {
+    try {
+      // Dismiss floating desktop-app promo banner if visible so it never intercepts clicks
+      const hasPromo = await page.locator("img[src*='hero-intro']").count().catch(() => 0);
+      if (hasPromo > 0) {
+        const promoClose = page.locator("button[aria-label='关闭'], button[aria-label='Close']").first();
+        if (await promoClose.isVisible().catch(() => false)) {
+          await promoClose.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(300);
+        }
+      }
+
+      const preFullResUrls = new Set(
+        await page
+          .evaluate(() =>
+            Array.from(document.querySelectorAll("img"))
+              .filter((img) => (img.naturalWidth || 0) >= 960 || (img.naturalHeight || 0) >= 960)
+              .map((img) => img.currentSrc || img.src)
+              .filter(Boolean)
+          )
+          .catch(() => [])
+      );
+
+      const thumbIndex = await page
+        .evaluate((u) => {
+          const vw = window.innerWidth || 1280;
+          const imgs = Array.from(document.querySelectorAll("img"));
+          for (let i = imgs.length - 1; i >= 0; i -= 1) {
+            const img = imgs[i];
+            const src = img.currentSrc || img.src || "";
+            if (src !== u) continue;
+            const r = img.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.left >= 80 && r.left <= vw * 0.64) {
+              return i;
+            }
+          }
+          return -1;
+        }, item.url)
+        .catch(() => -1);
+
+      if (thumbIndex >= 0) {
+        const loc = page.locator("img").nth(thumbIndex);
+        await loc.scrollIntoViewIfNeeded().catch(() => {});
+        await page.waitForTimeout(250);
+        await loc.click({ force: true });
+        openedLightbox = true;
+
+        const waitDeadline = Date.now() + 8000;
+        while (Date.now() < waitDeadline) {
+          const hiRes = await page
+            .evaluate(
+              ({ thumbUrl, prevUrls }) => {
+                const prev = new Set(prevUrls);
+                const candidates = Array.from(document.querySelectorAll("img"))
+                  .map((img) => {
+                    const r = img.getBoundingClientRect();
+                    return {
+                      src: img.currentSrc || img.src || "",
+                      nw: img.naturalWidth || 0,
+                      nh: img.naturalHeight || 0,
+                      w: r.width || 0,
+                      h: r.height || 0,
+                    };
+                  })
+                  .filter(
+                    (x) =>
+                      x.src &&
+                      x.src !== thumbUrl &&
+                      !x.src.includes("hero-intro") &&
+                      (x.nw >= 960 || x.nh >= 960) &&
+                      x.w >= 300
+                  )
+                  .sort((a, b) => {
+                    const aNew = prev.has(a.src) ? 0 : 1;
+                    const bNew = prev.has(b.src) ? 0 : 1;
+                    if (aNew !== bNew) return bNew - aNew;
+                    return b.nw * b.nh - a.nw * a.nh;
+                  });
+                return candidates[0] || null;
+              },
+              { thumbUrl: item.url, prevUrls: Array.from(preFullResUrls) }
+            )
+            .catch(() => null);
+
+          if (hiRes?.src) {
+            targetUrl = hiRes.src;
+            break;
+          }
+          await page.waitForTimeout(400);
+        }
+      }
+    } catch {
+      // Fall back to inline URL if lightbox upgrade fails
+    }
+  }
+
+  try {
+    return await downloadMediaFromContext(context, page, targetUrl, outDir, prefix, item.kind);
+  } finally {
+    if (openedLightbox) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.waitForTimeout(400);
+      // Fallback close button if Escape did not dismiss the lightbox
+      const closeBtn = page.locator("button[aria-label='关闭'], button[aria-label='Close']").first();
+      if (await closeBtn.isVisible().catch(() => false)) {
+        const box = await closeBtn.boundingBox().catch(() => null);
+        if (box && box.x < 100 && box.y < 100) {
+          await closeBtn.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(300);
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -1044,8 +1180,20 @@ export async function dispatchToSlot({
       let discoveredMedia = [];
       let completedNormally = false;
       let serviceBusy = false;
+      let quotaExceeded = false;
+      let clickedHydrateCard = false;
 
-      await page.waitForTimeout(4000);
+      await page.waitForTimeout(4500);
+
+      // Exclude user-sent attachment preview images that appear right-aligned immediately after sending
+      if (asciiUpload.uploadPaths.length > 0) {
+        const postSendMedia = await snapshotDomMedia(page);
+        for (const m of postSendMedia) {
+          if (m.kind === "image" && (m.leftRatio === undefined || m.leftRatio > 0.34)) {
+            baselineMediaUrls.add(m.url);
+          }
+        }
+      }
 
       while (Date.now() < deadline) {
         // Auto-resolve any Sentinel permission prompt that pops up mid-task
@@ -1063,40 +1211,111 @@ export async function dispatchToSlot({
         }
 
         const generating = await isStillGenerating(page, selectors);
-        // Fast-fail if Muse explicitly replies that video/image service is busy or message delivery is stuck
+        // Fast-fail if Muse explicitly replies that video/image service is busy, quota exhausted, or message delivery is stuck
         if (!generating) {
           const tailText = await page
             .evaluate((prevLen) => (document.body?.innerText || "").slice(Math.max(0, prevLen - 100)), baselineBodyLen)
             .catch(() => "");
           const deliveryStuck = /未确认送达|Message not delivered/i.test(tailText);
+          const hitQuota =
+            expectMedia !== "none" &&
+            /(已达到每周视频生成数量上限|本周视频额度已经用完|本小时视频额度用完|weekly video.*limit|quota used up|quota reset)/i.test(tailText);
           const mediaBusy =
             expectMedia !== "none" &&
-            /视频(服务|模型).*繁忙|没生成出来|Failed to generate video|service busy|try again in a few minutes/i.test(tailText);
-          if (deliveryStuck || mediaBusy) {
+            /(视频|图像|图片|生成)(服务|模型).*繁忙|没生成出来|没能出图|Failed to generate (video|image)|service busy|try again in a few minutes/i.test(tailText);
+          if (deliveryStuck || hitQuota || mediaBusy) {
             const existingNewMedia = (await snapshotDomMedia(page)).filter((m) => !baselineMediaUrls.has(m.url));
-            const curBadgeCnt = await page.locator("text=/^0:\\d{2}$/").count().catch(() => 0);
-            if (existingNewMedia.length === 0 && curBadgeCnt <= baselineDurationBadgeCount) {
+            const hasPostPromptBadge = await page
+              .evaluate((snippet) => {
+                const vw = window.innerWidth || 1280;
+                const nodes = Array.from(document.querySelectorAll("div, p, span, button"));
+                let promptNode = null;
+                for (let i = nodes.length - 1; i >= 0; i -= 1) {
+                  const el = nodes[i];
+                  if (el.children.length > 4) continue;
+                  if ((el.innerText || "").includes(snippet)) {
+                    promptNode = el;
+                    break;
+                  }
+                }
+                if (!promptNode) return false;
+                for (const el of nodes) {
+                  if (!/^0:\d{2}$/.test((el.innerText || "").trim())) continue;
+                  const r = el.getBoundingClientRect();
+                  if (r.width === 0 || r.height === 0 || r.left < 80 || r.left > vw * 0.64) continue;
+                  if (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) return true;
+                }
+                return false;
+              }, sentPromptSnippet)
+              .catch(() => false);
+            if (existingNewMedia.length === 0 && !hasPostPromptBadge) {
               serviceBusy = true;
+              if (hitQuota) quotaExceeded = true;
               break;
             }
           }
         }
-        // When expecting video, if a new 0:XX video card badge appeared in chat, click it so Muse hydrates the <video blob:...> stream
+        // When expecting video, locate any 0:XX video card rendered AFTER our sent prompt bubble (immune to virtual-list recycling)
+        // and click it so Muse hydrates the <video blob:...> stream.
         if (expectMedia === "video" || expectMedia === "any") {
-          const curBadges = page.locator("text=/^0:\\d{2}$/");
-          const badgeCount = await curBadges.count().catch(() => 0);
-          if (badgeCount > baselineDurationBadgeCount) {
-            const existingNewVids = (await snapshotDomMedia(page)).filter(
-              (m) => m.kind === "video" && !baselineMediaUrls.has(m.url)
-            );
-            if (existingNewVids.length === 0) {
+          const existingNewVids = (await snapshotDomMedia(page)).filter(
+            (m) => m.kind === "video" && !baselineMediaUrls.has(m.url)
+          );
+          if (existingNewVids.length === 0) {
+            const postPromptVideoBtn = await page
+              .evaluate((snippet) => {
+                const vw = window.innerWidth || 1280;
+                const nodes = Array.from(document.querySelectorAll("div, p, span, button"));
+                let promptNode = null;
+                for (let i = nodes.length - 1; i >= 0; i -= 1) {
+                  const el = nodes[i];
+                  if (el.children.length > 4) continue;
+                  if ((el.innerText || "").includes(snippet)) {
+                    promptNode = el;
+                    break;
+                  }
+                }
+                const matches = [];
+                for (const el of document.querySelectorAll("button, div, span")) {
+                  const aria = el.getAttribute("aria-label") || "";
+                  const txt = (el.innerText || "").trim();
+                  const isVidBtn =
+                    /打开生成的视频|Open generated video|Play video/i.test(aria) ||
+                    /^0:\d{2}$/.test(txt);
+                  if (!isVidBtn) continue;
+                  const r = el.getBoundingClientRect();
+                  if (r.width === 0 || r.height === 0 || r.left < 80 || r.left > vw * 0.64) continue;
+                  if (!promptNode || (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    matches.push({ x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top });
+                  }
+                }
+                return promptNode ? matches[matches.length - 1] || null : null;
+              }, sentPromptSnippet)
+              .catch(() => null);
+
+            const curBadges = page.locator("text=/^0:\\d{2}$/");
+            const badgeCount = await curBadges.count().catch(() => 0);
+
+            if (postPromptVideoBtn) {
+              await page.mouse.click(postPromptVideoBtn.x, postPromptVideoBtn.y).catch(() => {});
+              clickedHydrateCard = true;
+              await page.waitForTimeout(2500);
+            } else if (badgeCount > baselineDurationBadgeCount) {
               await curBadges.last().scrollIntoViewIfNeeded().catch(() => {});
               await curBadges.last().click({ force: true }).catch(() => {});
+              clickedHydrateCard = true;
               await page.waitForTimeout(2500);
             }
           }
         }
-        const domMedia = (await snapshotDomMedia(page)).filter((m) => !baselineMediaUrls.has(m.url));
+        const domMedia = (await snapshotDomMedia(page)).filter((m) => {
+          if (baselineMediaUrls.has(m.url)) return false;
+          // Ignore outgoing user bubble attachment images (especially 3+ image grids where left column may sit <= 0.38)
+          if (m.kind === "image" && asciiUpload.uploadPaths.length > 0 && !m.isGeneratedBtn) {
+            if (m.leftRatio === undefined || m.leftRatio > 0.25) return false;
+          }
+          return true;
+        });
         // Only trust network responses for large videos (>=500KB) or non-UI images when DOM also hasn't missed them
         const netMedia = capturedResponses
           .slice(baselineResponseCount)
@@ -1161,14 +1380,11 @@ export async function dispatchToSlot({
       let idx = 1;
       for (const item of prioritized) {
         try {
-          const saved = await downloadMediaFromContext(
-            context,
-            page,
-            item.url,
-            targetOutDir,
-            `${safePrefix}_${String(idx).padStart(2, "0")}`,
-            item.kind
-          );
+          const prefix = `${safePrefix}_${String(idx).padStart(2, "0")}`;
+          const saved =
+            item.kind === "image"
+              ? await downloadImagePreferFullRes(context, page, item, targetOutDir, prefix)
+              : await downloadMediaFromContext(context, page, item.url, targetOutDir, prefix, item.kind);
           const minBytes = saved.kind === "video" ? 450000 : 12000;
           if (saved.bytes >= minBytes) {
             savedFiles.push(saved);
@@ -1204,6 +1420,7 @@ export async function dispatchToSlot({
         appliedMistakeIds,
         resolvedPermissionPrompts,
         serviceBusy,
+        quotaExceeded,
         timedOut,
         elapsedSec,
         assistantText: latestText,

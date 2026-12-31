@@ -418,16 +418,17 @@ function sanitizeCssColor(val, fallback) {
 async function renderSubtitleOverlayPngs(cues, { width, height, aspectRatio, outDir, style = {} }) {
   const cfg = loadAccountsConfig();
   const isVertical = height > width || aspectRatio === "9:16" || aspectRatio === "3:4";
-  const fontSize = Math.max(18, Math.min(120, Math.round(Number(style.fontSize) || (isVertical ? 54 : 44))));
-  // Keep vertical captions well above Douyin / Xiaohongshu / Reels bottom UI controls
+  const fontSize = Math.max(20, Math.min(120, Math.round(Number(style.fontSize) || (isVertical ? 60 : 62))));
+  // Keep vertical captions well above Douyin / Xiaohongshu / Reels bottom UI controls; widescreen sits cleanly in cinema lower safe zone
   const bottomMarginPx = Math.max(
     10,
-    Math.min(Math.round(height * 0.6), Math.round(Number(style.bottomMarginPx ?? (isVertical ? height * 0.19 : height * 0.08))))
+    Math.min(Math.round(height * 0.6), Math.round(Number(style.bottomMarginPx ?? (isVertical ? height * 0.19 : height * 0.062))))
   );
-  const maxBoxWidthPx = Math.round(width * (isVertical ? 0.86 : 0.8));
+  const maxBoxWidthPx = Math.round(width * (isVertical ? 0.88 : 0.84));
   const textColor = sanitizeCssColor(style.textColor, "#FFFFFF");
-  const strokeColor = sanitizeCssColor(style.strokeColor, "#000000");
-  const bgColor = sanitizeCssColor(style.bgColor, "rgba(0, 0, 0, 0.42)");
+  const strokeColor = sanitizeCssColor(style.strokeColor, "rgba(18, 12, 8, 0.92)");
+  const bgColor = sanitizeCssColor(style.bgColor, "transparent");
+  const hasBgBox = bgColor !== "transparent" && bgColor !== "none";
 
   const browser = await chromium.launch({
     channel: cfg.chrome_channel || "chrome",
@@ -463,18 +464,18 @@ async function renderSubtitleOverlayPngs(cues, { width, height, aspectRatio, out
   }
   .caption {
     max-width: ${maxBoxWidthPx}px;
-    padding: 12px 24px;
-    border-radius: 14px;
+    padding: ${hasBgBox ? "12px 24px" : "4px 12px"};
+    border-radius: ${hasBgBox ? "14px" : "0px"};
     background: ${bgColor};
     color: ${textColor};
     font-size: ${fontSize}px;
-    font-weight: 700;
-    line-height: 1.35;
+    font-weight: 800;
+    line-height: 1.32;
     text-align: center;
-    letter-spacing: 0.5px;
-    -webkit-text-stroke: 2px ${strokeColor};
+    letter-spacing: 2px;
+    -webkit-text-stroke: ${isVertical ? "5px" : "5.5px"} ${strokeColor};
     paint-order: stroke fill;
-    text-shadow: 0 3px 10px rgba(0, 0, 0, 0.85);
+    text-shadow: 0 4px 14px rgba(0, 0, 0, 0.88), 0 1px 4px rgba(0, 0, 0, 0.96);
     word-break: break-word;
   }
 </style>
