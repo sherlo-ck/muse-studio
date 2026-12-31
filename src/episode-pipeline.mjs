@@ -232,6 +232,8 @@ export async function runEpisodePipeline({
     if (!videoFile) {
       prevLastFramePath = null;
       failedCount += 1;
+      const allSlotsExhausted = attempts === 0 && exhaustedSlots.size > 0;
+      const hitQuota = Boolean(finalResult?.quotaExceeded) || allSlotsExhausted;
       await upsertShots(epPaths.projectDir, {
         episode: epPaths.episodeNumber,
         shots: [
@@ -240,7 +242,15 @@ export async function runEpisodePipeline({
             assigned_slot: usedSlot,
             status: "failed",
             qc_status: "needs_fix",
-            qc_notes: lastErr || (finalResult?.serviceBusy ? "Meta upstream video service busy after retries" : "No video downloaded"),
+            qc_notes:
+              lastErr ||
+              (allSlotsExhausted
+                ? `All configured video slots exhausted quota (${Array.from(exhaustedSlots).join(", ")}); skipped dispatch`
+                : hitQuota
+                  ? `Video quota exhausted on ${usedSlot}`
+                  : finalResult?.serviceBusy
+                    ? "Meta upstream video service busy after retries"
+                    : "No video downloaded"),
           },
         ],
       });
@@ -250,8 +260,9 @@ export async function runEpisodePipeline({
         slotId: usedSlot,
         attempts,
         serviceBusy: Boolean(finalResult?.serviceBusy),
+        quotaExceeded: hitQuota,
         timedOut: Boolean(finalResult?.timedOut),
-        error: lastErr || null,
+        error: lastErr || (allSlotsExhausted ? "All configured video slots exhausted quota" : null),
         screenshotPath: finalResult?.screenshotPath || null,
       });
       continue;
@@ -385,6 +396,7 @@ export async function runEpisodePipeline({
       skipped: skippedCount,
       failed: failedCount,
       busyRetries: busyRetriesTotal,
+      exhaustedSlots: Array.from(exhaustedSlots),
     },
     shots: shotReports,
     overviewSheet,

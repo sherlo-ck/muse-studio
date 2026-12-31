@@ -205,19 +205,23 @@ function splitDialogueSentences(text, maxChars = 16) {
 
 /**
  * Infer approximate spoken-dialogue time window [startSec, endSec] from beat markers in prompt,
- * e.g. "(8-12s) ... speaking ...: \"...\"" so subtitles do not appear during silent action beats.
+ * supporting both parenthesized "(8-12s)" and line-prefixed "3.5-7.8s:" markers, and spanning
+ * all speech-bearing beats within the shot.
  */
-function inferDialogueWindowFromPrompt(prompt, dialogue, clipDuration) {
+export function inferDialogueWindowFromPrompt(prompt, dialogue, clipDuration) {
   const text = String(prompt || "");
   if (!text) return null;
 
-  const beatRe = /\(\s*(\d+(?:\.\d+)?)\s*[-–~to]+\s*(\d+(?:\.\d+)?)\s*s?\s*\)/gi;
+  const beatRe = /(?:\(\s*|(?:^|\n)[ \t]*(?:[-*•]\s*)?|\bFrom\s+)(\d+(?:\.\d+)?)\s*[-–~to]+\s*(\d+(?:\.\d+)?)\s*s(?:\s*\)|\s*[:：,])?/gim;
   const matches = [];
   let m;
   while ((m = beatRe.exec(text)) !== null) {
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end > clipDuration + 2) continue;
     matches.push({
-      start: Number(m[1]),
-      end: Number(m[2]),
+      start,
+      end,
       index: m.index,
       len: m[0].length,
     });
@@ -225,21 +229,28 @@ function inferDialogueWindowFromPrompt(prompt, dialogue, clipDuration) {
   if (matches.length === 0) return null;
 
   const dialogueProbe = String(dialogue || "").replace(/[，。！？、,.!?\s"“”]+/g, "").slice(0, 6);
+  let speechStart = Infinity;
+  let speechEnd = -Infinity;
   for (let i = 0; i < matches.length; i += 1) {
     const segStart = matches[i].index + matches[i].len;
     const segEnd = i + 1 < matches.length ? matches[i + 1].index : text.length;
     const segment = text.slice(segStart, segEnd);
     const hasQuote = (dialogueProbe && segment.includes(dialogueProbe)) || /["“][^"”]{2,}["”]/.test(segment);
-    const hasSpeechVerb = /\b(speak|speaking|says|saying|whisper|whispering|murmur|murmurs|murmuring|shout|shouting|dialogue)\b|开口|说道|低语|念白|台词/i.test(
-      segment
-    );
-    if (hasQuote || hasSpeechVerb) {
-      const start = Math.max(0, Math.min(clipDuration - 0.5, matches[i].start));
-      const end = Math.max(start + 0.5, Math.min(clipDuration - 0.05, matches[i].end));
-      return { start, end };
+    const hasSpeechVerb =
+      /\b(speak|speaking|speaks|says|saying|whisper|whispering|murmur|murmurs|murmuring|shout|shouting|shouts|calls\s+out|exclaims|replies|boasts|cheer|cheers|dialogue)\b|开口|说道|低语|念白|台词|喊话|齐呼/i.test(
+        segment
+      );
+    const isExplicitSilent = /\b(silent|no speech|reaction hold)\b|静默|无台词/i.test(segment) && !hasQuote && !hasSpeechVerb;
+    if (!isExplicitSilent && (hasQuote || hasSpeechVerb)) {
+      speechStart = Math.min(speechStart, matches[i].start);
+      speechEnd = Math.max(speechEnd, matches[i].end);
     }
   }
-  return null;
+  if (!Number.isFinite(speechStart) || !Number.isFinite(speechEnd) || speechEnd <= speechStart) return null;
+
+  const start = Math.max(0, Math.min(clipDuration - 0.5, speechStart));
+  const end = Math.max(start + 0.5, Math.min(clipDuration - 0.05, speechEnd));
+  return { start: Number(start.toFixed(2)), end: Number(end.toFixed(2)) };
 }
 
 /**
@@ -317,16 +328,23 @@ export async function buildSubtitlesFromManifest(
         }
 
         const usableDuration = Math.max(0.4, windowEnd - windowStart);
+        const clipMaxEnd = effectiveStart + Math.max(0.4, duration - 0.05);
         let subCursor = effectiveStart + windowStart;
-        for (const piece of pieces) {
+        for (let pIdx = 0; pIdx < pieces.length; pIdx += 1) {
+          const piece = pieces[pIdx];
           const segDur = (usableDuration * Math.max(1, piece.length)) / totalChars;
-          cues.push({
-            start: Number(subCursor.toFixed(3)),
-            end: Number((subCursor + Math.max(0.35, segDur - 0.05)).toFixed(3)),
-            text: piece,
-            shot_id: shot.shot_id,
-          });
-          subCursor += segDur;
+          const nextCursor = subCursor + segDur;
+          const gap = segDur > 0.12 ? 0.04 : 0.01;
+          const cueEnd = Math.min(clipMaxEnd, pIdx < pieces.length - 1 ? Math.max(subCursor + 0.05, nextCursor - gap) : nextCursor);
+          if (cueEnd > subCursor) {
+            cues.push({
+              start: Number(subCursor.toFixed(3)),
+              end: Number(cueEnd.toFixed(3)),
+              text: piece,
+              shot_id: shot.shot_id,
+            });
+          }
+          subCursor = nextCursor;
         }
       }
     }
@@ -770,7 +788,9 @@ export async function estimateDialogueWindowLocally(videoPath, { prompt = "", di
     return { ...promptWin, source: "prompt_beat_window", health };
   }
 
-  // Fallback: compute non-silent audio segments and pick the strongest trailing/mid active block
+  // Fallback: compute non-silent audio segments and select a plausible speech span (never squeeze full dialogue into a tiny tail blip)
+  const dialogueChars = String(dialogue || "").replace(/\s+/g, "").length;
+  const minSpeechWindowSec = Math.min(duration * 0.72, Math.max(1.6, dialogueChars * 0.15));
   const sils = [...health.silenceIntervals].sort((a, b) => a.start - b.start);
   const activeBlocks = [];
   let cursor = 0;
@@ -784,11 +804,21 @@ export async function estimateDialogueWindowLocally(videoPath, { prompt = "", di
     activeBlocks.push({ start: cursor, end: duration - 0.05 });
   }
   if (activeBlocks.length > 0 && activeBlocks.length <= 4) {
-    const picked = activeBlocks[activeBlocks.length - 1];
-    if (picked.end - picked.start < duration * 0.82) {
+    // Prefer the longest active block that can plausibly hold the dialogue; otherwise span from first to last active block
+    const sortedByLen = [...activeBlocks].sort((a, b) => (b.end - b.start) - (a.end - a.start));
+    const longest = sortedByLen[0];
+    const spanStart = activeBlocks[0].start;
+    const spanEnd = activeBlocks[activeBlocks.length - 1].end;
+    const chosen =
+      longest.end - longest.start >= minSpeechWindowSec
+        ? longest
+        : spanEnd - spanStart >= minSpeechWindowSec
+          ? { start: spanStart, end: spanEnd }
+          : null;
+    if (chosen && chosen.end - chosen.start < duration * 0.88) {
       return {
-        start: Number(picked.start.toFixed(2)),
-        end: Number(picked.end.toFixed(2)),
+        start: Number(chosen.start.toFixed(2)),
+        end: Number(chosen.end.toFixed(2)),
         source: "ffmpeg_active_audio",
         health,
       };

@@ -856,7 +856,6 @@ export async function loginSlotInteractive(slotId) {
       });
       return { slotId, email: slotCfg.email, profileDir: slotCfg.profileDir, loggedIn };
     } finally {
-      asciiUpload.cleanup();
       await context.close().catch(() => {});
     }
   });
@@ -937,7 +936,6 @@ export async function checkSlotSession(slotId, { visible = false, resolvePermiss
         screenshotPath,
       };
     } finally {
-      asciiUpload.cleanup();
       await context.close().catch(() => {});
     }
   });
@@ -1152,6 +1150,8 @@ export async function dispatchToSlot({
       const baselineDurationBadgeCount = await page.locator("text=/^0:\\d{2}$/").count().catch(() => 0);
       const baselineResponseCount = capturedResponses.length;
       const sentPromptSnippet = fullPrompt.trim().slice(0, 36);
+      const rawPromptSnippet = String(prompt || "").trim().slice(0, 36);
+      const promptSnippets = Array.from(new Set([rawPromptSnippet, sentPromptSnippet].filter(Boolean)));
       const baselineAssistantText = await readLatestAssistantText(page, selectors, sentPromptSnippet);
       const baselineBodyLen = await page.evaluate(() => (document.body?.innerText || "").length).catch(() => 0);
 
@@ -1181,19 +1181,30 @@ export async function dispatchToSlot({
       let completedNormally = false;
       let serviceBusy = false;
       let quotaExceeded = false;
-      let clickedHydrateCard = false;
+      let lastHydrateClickAt = 0;
 
       await page.waitForTimeout(4500);
 
-      // Exclude user-sent attachment preview images that appear right-aligned immediately after sending
+      // Exclude user-sent attachment preview images (including 3+ multi-column grids) that appear immediately after sending.
+      // AI never finishes generating a new image within 4.5s, so any non-generated-button image right after send is an upload preview.
       if (asciiUpload.uploadPaths.length > 0) {
         const postSendMedia = await snapshotDomMedia(page);
         for (const m of postSendMedia) {
-          if (m.kind === "image" && (m.leftRatio === undefined || m.leftRatio > 0.34)) {
+          if (m.kind === "image" && !m.isGeneratedBtn) {
             baselineMediaUrls.add(m.url);
           }
         }
       }
+
+      const filterNewDomMedia = (items) =>
+        items.filter((m) => {
+          if (baselineMediaUrls.has(m.url)) return false;
+          // Ignore outgoing user bubble attachment images (especially 3+ image grids where left column may sit <= 0.38)
+          if (m.kind === "image" && asciiUpload.uploadPaths.length > 0 && !m.isGeneratedBtn) {
+            if (m.leftRatio === undefined || m.leftRatio > 0.22) return false;
+          }
+          return true;
+        });
 
       while (Date.now() < deadline) {
         // Auto-resolve any Sentinel permission prompt that pops up mid-task
@@ -1224,29 +1235,32 @@ export async function dispatchToSlot({
             expectMedia !== "none" &&
             /(视频|图像|图片|生成)(服务|模型).*繁忙|没生成出来|没能出图|Failed to generate (video|image)|service busy|try again in a few minutes/i.test(tailText);
           if (deliveryStuck || hitQuota || mediaBusy) {
-            const existingNewMedia = (await snapshotDomMedia(page)).filter((m) => !baselineMediaUrls.has(m.url));
+            const existingNewMedia = filterNewDomMedia(await snapshotDomMedia(page));
             const hasPostPromptBadge = await page
-              .evaluate((snippet) => {
+              .evaluate((snippets) => {
                 const vw = window.innerWidth || 1280;
                 const nodes = Array.from(document.querySelectorAll("div, p, span, button"));
                 let promptNode = null;
                 for (let i = nodes.length - 1; i >= 0; i -= 1) {
                   const el = nodes[i];
                   if (el.children.length > 4) continue;
-                  if ((el.innerText || "").includes(snippet)) {
+                  const txt = el.innerText || "";
+                  if (snippets.some((sn) => txt.includes(sn))) {
                     promptNode = el;
                     break;
                   }
                 }
                 if (!promptNode) return false;
                 for (const el of nodes) {
-                  if (!/^0:\d{2}$/.test((el.innerText || "").trim())) continue;
+                  const aria = el.getAttribute("aria-label") || "";
+                  const isVid = /打开生成的视频|Open generated video|Play video/i.test(aria) || /^0:\d{2}$/.test((el.innerText || "").trim());
+                  if (!isVid) continue;
                   const r = el.getBoundingClientRect();
                   if (r.width === 0 || r.height === 0 || r.left < 80 || r.left > vw * 0.64) continue;
                   if (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) return true;
                 }
                 return false;
-              }, sentPromptSnippet)
+              }, promptSnippets)
               .catch(() => false);
             if (existingNewMedia.length === 0 && !hasPostPromptBadge) {
               serviceBusy = true;
@@ -1255,27 +1269,38 @@ export async function dispatchToSlot({
             }
           }
         }
-        // When expecting video, locate any 0:XX video card rendered AFTER our sent prompt bubble (immune to virtual-list recycling)
-        // and click it so Muse hydrates the <video blob:...> stream.
+        // When expecting video, locate any video card rendered AFTER our sent prompt bubble (immune to virtual-list recycling),
+        // scroll it into view, and click it (rate-limited to avoid toggling an already-opening lightbox) so Muse hydrates <video blob:...>.
         if (expectMedia === "video" || expectMedia === "any") {
           const existingNewVids = (await snapshotDomMedia(page)).filter(
             (m) => m.kind === "video" && !baselineMediaUrls.has(m.url)
           );
-          if (existingNewVids.length === 0) {
+          const lightboxAlreadyOpen = await page
+            .evaluate(() => {
+              const closeBtn = document.querySelector("button[aria-label='关闭'], button[aria-label='Close']");
+              if (!closeBtn) return false;
+              const r = closeBtn.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && r.left < 100 && r.top < 100;
+            })
+            .catch(() => false);
+          const canClickHydrate = Date.now() - lastHydrateClickAt >= 12000 && !lightboxAlreadyOpen;
+          if (existingNewVids.length === 0 && canClickHydrate) {
             const postPromptVideoBtn = await page
-              .evaluate((snippet) => {
+              .evaluate((snippets) => {
                 const vw = window.innerWidth || 1280;
                 const nodes = Array.from(document.querySelectorAll("div, p, span, button"));
                 let promptNode = null;
                 for (let i = nodes.length - 1; i >= 0; i -= 1) {
                   const el = nodes[i];
                   if (el.children.length > 4) continue;
-                  if ((el.innerText || "").includes(snippet)) {
+                  const txt = el.innerText || "";
+                  if (snippets.some((sn) => txt.includes(sn))) {
                     promptNode = el;
                     break;
                   }
                 }
-                const matches = [];
+                if (!promptNode) return null;
+                let lastTarget = null;
                 for (const el of document.querySelectorAll("button, div, span")) {
                   const aria = el.getAttribute("aria-label") || "";
                   const txt = (el.innerText || "").trim();
@@ -1285,12 +1310,16 @@ export async function dispatchToSlot({
                   if (!isVidBtn) continue;
                   const r = el.getBoundingClientRect();
                   if (r.width === 0 || r.height === 0 || r.left < 80 || r.left > vw * 0.64) continue;
-                  if (!promptNode || (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
-                    matches.push({ x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top });
+                  if (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                    lastTarget = el;
                   }
                 }
-                return promptNode ? matches[matches.length - 1] || null : null;
-              }, sentPromptSnippet)
+                if (!lastTarget) return null;
+                lastTarget.scrollIntoView({ block: "center", inline: "nearest" });
+                const r2 = lastTarget.getBoundingClientRect();
+                if (r2.width === 0 || r2.height === 0) return null;
+                return { x: r2.left + r2.width / 2, y: r2.top + r2.height / 2 };
+              }, promptSnippets)
               .catch(() => null);
 
             const curBadges = page.locator("text=/^0:\\d{2}$/");
@@ -1298,24 +1327,17 @@ export async function dispatchToSlot({
 
             if (postPromptVideoBtn) {
               await page.mouse.click(postPromptVideoBtn.x, postPromptVideoBtn.y).catch(() => {});
-              clickedHydrateCard = true;
+              lastHydrateClickAt = Date.now();
               await page.waitForTimeout(2500);
             } else if (badgeCount > baselineDurationBadgeCount) {
               await curBadges.last().scrollIntoViewIfNeeded().catch(() => {});
               await curBadges.last().click({ force: true }).catch(() => {});
-              clickedHydrateCard = true;
+              lastHydrateClickAt = Date.now();
               await page.waitForTimeout(2500);
             }
           }
         }
-        const domMedia = (await snapshotDomMedia(page)).filter((m) => {
-          if (baselineMediaUrls.has(m.url)) return false;
-          // Ignore outgoing user bubble attachment images (especially 3+ image grids where left column may sit <= 0.38)
-          if (m.kind === "image" && asciiUpload.uploadPaths.length > 0 && !m.isGeneratedBtn) {
-            if (m.leftRatio === undefined || m.leftRatio > 0.25) return false;
-          }
-          return true;
-        });
+        const domMedia = filterNewDomMedia(await snapshotDomMedia(page));
         // Only trust network responses for large videos (>=500KB) or non-UI images when DOM also hasn't missed them
         const netMedia = capturedResponses
           .slice(baselineResponseCount)
