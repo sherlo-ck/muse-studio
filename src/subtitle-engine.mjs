@@ -263,13 +263,16 @@ export function inferDialogueWindowFromPrompt(prompt, dialogue, clipDuration) {
  */
 export async function buildSubtitlesFromManifest(
   projectNameOrPath,
-  { episode = 1, transitionSec = 0, maxCharsPerLine = 16, onlyExistingClips = true } = {}
+  { episode = 1, transitionSec = 0, maxCharsPerLine = 16, onlyExistingClips = true, clipTimeline = null } = {}
 ) {
   const projectDir = resolveProjectDir(projectNameOrPath);
   const manifest = readShotManifest(projectDir, episode);
   const cues = [];
   let cursor = 0;
   let processedClips = 0;
+  const timelineByShotId = new Map(
+    Array.isArray(clipTimeline) ? clipTimeline.filter((t) => t?.shot_id).map((t) => [t.shot_id, t]) : []
+  );
 
   for (let i = 0; i < manifest.shots.length; i += 1) {
     const shot = manifest.shots[i];
@@ -277,26 +280,47 @@ export async function buildSubtitlesFromManifest(
     const hasClip = Boolean(clipPath && fs.existsSync(clipPath));
     if (onlyExistingClips && !hasClip) continue;
 
-    let duration = Number(shot.duration_sec || 0);
-    if (hasClip) {
+    const tlEntry = timelineByShotId.get(shot.shot_id) || null;
+    const trimIn = tlEntry
+      ? Math.max(0, Number(tlEntry.trimInSec || 0))
+      : Number.isFinite(Number(shot.trim_in_sec)) && Number(shot.trim_in_sec) > 0
+        ? Number(shot.trim_in_sec)
+        : 0;
+
+    let rawDuration = Number(shot.duration_sec || 0);
+    if (hasClip && !tlEntry) {
       const probed = await probeVideoInfo(clipPath).catch(() => null);
       if (probed && probed.durationSec > 0) {
-        duration = probed.durationSec;
+        rawDuration = probed.durationSec;
       }
     }
+    let duration = tlEntry
+      ? Number(tlEntry.trimmedDuration || 0)
+      : (() => {
+          const trimOut =
+            Number.isFinite(Number(shot.trim_out_sec)) && Number(shot.trim_out_sec) > trimIn
+              ? Math.min(rawDuration || Number(shot.trim_out_sec), Number(shot.trim_out_sec))
+              : rawDuration;
+          return Math.max(0, trimOut - trimIn);
+        })();
     if (duration <= 0) continue;
 
-    const effectiveStart = processedClips === 0 ? 0 : Math.max(0, cursor - transitionSec);
+    const audioLead = tlEntry ? Math.max(0, Number(tlEntry.audioLeadSec || 0)) : 0;
+    const effectiveStart = tlEntry
+      ? Math.max(0, Number(tlEntry.timelineStartSec || 0) - audioLead)
+      : processedClips === 0
+        ? 0
+        : Math.max(0, cursor - transitionSec);
 
     if (Array.isArray(shot.dialogue_cues) && shot.dialogue_cues.length > 0) {
       for (const relCue of shot.dialogue_cues) {
         if (!relCue || !relCue.text) continue;
-        const relStart = Math.max(0, Number(relCue.start) || 0);
-        const relEnd = Math.min(duration, Number(relCue.end) || duration);
-        if (relEnd <= relStart) continue;
+        const shiftedStart = Math.max(0, (Number(relCue.start) || 0) - trimIn);
+        const shiftedEnd = Math.min(duration, (Number(relCue.end) || duration + trimIn) - trimIn);
+        if (shiftedEnd <= shiftedStart + 0.04) continue;
         cues.push({
-          start: Number((effectiveStart + relStart).toFixed(3)),
-          end: Number((effectiveStart + relEnd).toFixed(3)),
+          start: Number((effectiveStart + shiftedStart).toFixed(3)),
+          end: Number((effectiveStart + shiftedEnd).toFixed(3)),
           text: String(relCue.text).trim(),
           shot_id: shot.shot_id,
         });
@@ -310,16 +334,16 @@ export async function buildSubtitlesFromManifest(
         let windowStart;
         let windowEnd;
         if (Number.isFinite(Number(shot.dialogue_start_sec)) && shot.dialogue_start_sec !== null && shot.dialogue_start_sec !== undefined) {
-          windowStart = Math.max(0, Math.min(duration - 0.4, Number(shot.dialogue_start_sec)));
+          windowStart = Math.max(0, Math.min(duration - 0.4, Number(shot.dialogue_start_sec) - trimIn));
           windowEnd =
             Number.isFinite(Number(shot.dialogue_end_sec)) && shot.dialogue_end_sec !== null && shot.dialogue_end_sec !== undefined
-              ? Math.max(windowStart + 0.4, Math.min(duration - 0.05, Number(shot.dialogue_end_sec)))
+              ? Math.max(windowStart + 0.4, Math.min(duration - 0.05, Number(shot.dialogue_end_sec) - trimIn))
               : Math.max(windowStart + 0.4, duration - 0.1);
         } else {
-          const inferred = inferDialogueWindowFromPrompt(shot.prompt, dialogue, duration);
+          const inferred = inferDialogueWindowFromPrompt(shot.prompt, dialogue, rawDuration || duration);
           if (inferred) {
-            windowStart = inferred.start;
-            windowEnd = inferred.end;
+            windowStart = Math.max(0, Math.min(duration - 0.4, inferred.start - trimIn));
+            windowEnd = Math.max(windowStart + 0.4, Math.min(duration - 0.05, inferred.end - trimIn));
           } else {
             const padStart = Math.min(0.25, duration * 0.08);
             windowStart = padStart;
@@ -351,6 +375,21 @@ export async function buildSubtitlesFromManifest(
 
     cursor = effectiveStart + duration;
     processedClips += 1;
+  }
+
+  // Enforce strict monotonic non-overlapping cues across shot boundaries (e.g. fallback J-Cut audio pre-lap)
+  cues.sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let k = 1; k < cues.length; k += 1) {
+    const prev = cues[k - 1];
+    const curr = cues[k];
+    if (curr.start < prev.end + 0.02) {
+      const clampedPrevEnd = Math.max(prev.start + 0.25, curr.start - 0.02);
+      prev.end = Number(Math.min(prev.end, clampedPrevEnd).toFixed(3));
+      if (curr.start < prev.end + 0.02) {
+        curr.start = Number((prev.end + 0.02).toFixed(3));
+        curr.end = Number(Math.max(curr.start + 0.25, curr.end).toFixed(3));
+      }
+    }
   }
   return cues;
 }

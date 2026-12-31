@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertValidApiBaseUrl, normalizeProviderId } from "./providers/base.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const STUDIO_ROOT = path.resolve(__dirname, "..");
@@ -163,13 +164,23 @@ export function getSlotConfig(slotId) {
     throw new Error(`Unknown slot "${slotId}". Valid slots: ${valid}`);
   }
   const slot = cfg.slots[slotId];
+  const provider = normalizeProviderId(slot.provider, "muse-web");
   const profileDir = path.join(cfg.profilesRoot, slotId);
-  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  if (provider === "muse-web") {
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  }
   const envProxy = process.env[`MUSE_${slotId.toUpperCase()}_PROXY`] || process.env.MUSE_PROXY || "";
   const effectiveProxy = assertValidProxy(slot.proxy || envProxy || cfg.default_proxy || "");
+  const parsedPriority =
+    slot.priority !== null && slot.priority !== undefined && slot.priority !== "" && Number.isFinite(Number(slot.priority))
+      ? Number(slot.priority)
+      : 10;
   return {
     slotId,
     ...slot,
+    provider,
+    capabilities: Array.isArray(slot.capabilities) ? slot.capabilities : undefined,
+    priority: parsedPriority,
     baseUrl: cfg.base_url,
     chromeChannel: cfg.chrome_channel || "chrome",
     defaultHeadless: process.env.MUSE_VISIBLE === "1" ? false : Boolean(cfg.default_headless),
@@ -181,15 +192,62 @@ export function getSlotConfig(slotId) {
   };
 }
 
+const ALLOWED_SLOT_PATCH_KEYS = new Set([
+  "label",
+  "email",
+  "role",
+  "provider",
+  "capabilities",
+  "priority",
+  "api_key_env",
+  "api_base_url",
+  "model",
+  "proxy",
+  "timeout_ms",
+  "default_media_kind",
+  "system_prefix",
+  "permission_prompt_policy",
+]);
+
+function assertValidEnvVarName(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  if (!/^[A-Z][A-Z0-9_]*$/.test(s)) {
+    throw new Error(`Invalid api_key_env "${s}". Must be an uppercase env var name matching /^[A-Z][A-Z0-9_]*$/.`);
+  }
+  return s;
+}
+
 export function updateSlotConfig(slotId, patch) {
   assertValidSlotId(slotId);
   const raw = JSON.parse(fs.readFileSync(ACCOUNTS_CONFIG_PATH, "utf8"));
   if (!hasOwn(raw.slots, slotId)) {
     throw new Error(`Unknown slot "${slotId}"`);
   }
-  const safePatch = { ...patch };
+  const safePatch = {};
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (ALLOWED_SLOT_PATCH_KEYS.has(k) && v !== undefined) {
+      safePatch[k] = v;
+    }
+  }
+  if (safePatch.provider !== undefined) {
+    safePatch.provider = normalizeProviderId(safePatch.provider, "muse-web");
+  }
+  if (safePatch.priority !== undefined) {
+    if (safePatch.priority === null || safePatch.priority === "" || !Number.isFinite(Number(safePatch.priority))) {
+      delete safePatch.priority;
+    } else {
+      safePatch.priority = Number(safePatch.priority);
+    }
+  }
+  if (safePatch.api_key_env !== undefined) {
+    safePatch.api_key_env = assertValidEnvVarName(safePatch.api_key_env);
+  }
   if (safePatch.proxy !== undefined) {
     safePatch.proxy = assertValidProxy(safePatch.proxy);
+  }
+  if (safePatch.api_base_url !== undefined) {
+    safePatch.api_base_url = safePatch.api_base_url === "" ? "" : assertValidApiBaseUrl(safePatch.api_base_url);
   }
   if (safePatch.permission_prompt_policy !== undefined) {
     safePatch.permission_prompt_policy = normalizePermissionPolicy(safePatch.permission_prompt_policy, "deny");
@@ -206,10 +264,21 @@ export function addSlotConfig(slotId, slotData) {
   if (hasOwn(raw.slots, slotId)) {
     throw new Error(`Slot "${slotId}" already exists. Use studio_configure_slot to update it.`);
   }
+  const hasPriority =
+    slotData.priority !== null &&
+    slotData.priority !== undefined &&
+    slotData.priority !== "" &&
+    Number.isFinite(Number(slotData.priority));
   raw.slots[slotId] = {
     label: slotData.label || slotId,
     email: slotData.email || "",
     role: slotData.role || "general",
+    provider: normalizeProviderId(slotData.provider, "muse-web"),
+    ...(Array.isArray(slotData.capabilities) ? { capabilities: slotData.capabilities } : {}),
+    ...(hasPriority ? { priority: Number(slotData.priority) } : {}),
+    ...(slotData.api_key_env ? { api_key_env: assertValidEnvVarName(slotData.api_key_env) } : {}),
+    ...(slotData.api_base_url ? { api_base_url: assertValidApiBaseUrl(slotData.api_base_url) } : {}),
+    ...(slotData.model ? { model: String(slotData.model).trim() } : {}),
     proxy: assertValidProxy(slotData.proxy || ""),
     timeout_ms: slotData.timeout_ms || 300000,
     default_media_kind: slotData.default_media_kind || "any",

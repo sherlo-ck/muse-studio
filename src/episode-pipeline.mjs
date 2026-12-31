@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { assertValidSlotId, findPrimarySlotForRole, getSlotConfig, sanitizeFileSegment } from "./config.mjs";
+import { lintStoryboardManifest } from "./director-linter.mjs";
 import { extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
-import { dispatchToSlot } from "./muse-driver.mjs";
+import { buildSlotPlanForShot, dispatchMediaTask } from "./providers/router.mjs";
 import {
   ensureEpisodeDirs,
   formatEpisodeTag,
@@ -50,11 +51,17 @@ export async function runEpisodePipeline({
   maxBusyRetries = 2,
   autoChainLastFrame = true,
   autoRender = true,
-  transition = "fade",
+  transition = "none",
   transitionSec = 0.4,
+  jCutLeadSec = 0.5,
+  lookGrade = "none",
   bgmPath = null,
-  bgmVolume = 0.18,
+  bgmMood = null,
+  bgmVolume = null,
   bgmDucking = true,
+  preferredProvider = null,
+  allowCrossProviderFailover = false,
+  autoFixNoMusicForBgm = true,
   burnSubtitles = true,
   renderOutputPath = null,
   exportVerticalSpinoff = false,
@@ -83,6 +90,13 @@ export async function runEpisodePipeline({
       getSlotConfig(standbySlot);
     }
   }
+  const hasUnifiedBgm = Boolean(bgmPath || bgmMood);
+  const directorLint = lintStoryboardManifest(manifest, {
+    episode: epPaths.episodeNumber,
+    hasUnifiedBgm,
+    autoFix: hasUnifiedBgm && autoFixNoMusicForBgm,
+  });
+
   const targetSet = Array.isArray(onlyShotIds) && onlyShotIds.length > 0 ? new Set(onlyShotIds) : null;
 
   const shotReports = [];
@@ -167,7 +181,15 @@ export async function runEpisodePipeline({
 
     const aspectRatio = manifest.aspect_ratio || "9:16";
     const durationSec = Number(shot.duration_sec || 12);
-    const fullPrompt = `Generate a ${durationSec}-second ${aspectRatio} video with Muse Video 2 (with synchronized native audio):\n${shot.prompt}`;
+    const hasNoMusicGuard =
+      /\bno\s+(?:background\s+|bg\s+)?(?:music|bgm|score|soundtrack)\b|\bwithout\s+(?:background\s+)?(?:music|bgm)\b|\bmusic[- ]free\b|无背景音乐|无配乐|不要配乐|不要背景音乐|纯环境音/i.test(
+        shot.prompt
+      );
+    const shotPromptBase =
+      hasUnifiedBgm && autoFixNoMusicForBgm && !hasNoMusicGuard
+        ? `${shot.prompt.trim()}\nNo music; keep clean diegetic location acoustics only.`
+        : shot.prompt;
+    const fullPrompt = `Generate a ${durationSec}-second ${aspectRatio} video with Muse Video 2 (with synchronized native audio):\n${shotPromptBase}`;
 
     // Respect explicit primarySlot override; avoid dispatching video to legacy image-only assigned_slot (e.g. muse2)
     let initialSlot = mainSlot;
@@ -182,13 +204,15 @@ export async function runEpisodePipeline({
       }
     }
 
-    const slotPlan = [initialSlot];
-    for (let r = 0; r < maxBusyRetries; r += 1) {
-      slotPlan.push(initialSlot);
-    }
-    if (standbySlot && !slotPlan.includes(standbySlot)) {
-      slotPlan.push(standbySlot);
-    }
+    const slotPlan = buildSlotPlanForShot({
+      shot,
+      primarySlot: initialSlot,
+      standbySlot,
+      maxBusyRetries,
+      preferredProvider,
+      allowCrossProviderFailover,
+      exhaustedSlots,
+    });
 
     let finalResult = null;
     let videoFile = null;
@@ -203,10 +227,14 @@ export async function runEpisodePipeline({
       if (attemptIdx > 0) busyRetriesTotal += 1;
 
       try {
-        const res = await dispatchToSlot({
+        const usedCfg = getSlotConfig(usedSlot);
+        const promptForProvider = usedCfg.provider === "muse-web" ? fullPrompt : shotPromptBase;
+        const res = await dispatchMediaTask({
           slotId: usedSlot,
-          prompt: fullPrompt,
+          prompt: promptForProvider,
           attachments,
+          durationSec,
+          aspectRatio,
           outputDir: epPaths.clipsDir,
           filePrefix: shot.shot_id,
           expectMedia: "video",
@@ -347,7 +375,10 @@ export async function runEpisodePipeline({
       outputPath: renderOutputPath || defaultOut,
       transition,
       transitionSec,
+      jCutLeadSec,
+      lookGrade,
       bgmPath: bgmPath || undefined,
+      bgmMood: bgmMood || undefined,
       bgmVolume,
       bgmDucking,
       burnSubtitles,
@@ -397,6 +428,15 @@ export async function runEpisodePipeline({
       failed: failedCount,
       busyRetries: busyRetriesTotal,
       exhaustedSlots: Array.from(exhaustedSlots),
+      directorCinemaScore: directorLint.cinemaScore,
+      directorHighWarnings: directorLint.warningCounts.high,
+    },
+    directorLint: {
+      passed: directorLint.passed,
+      cinemaScore: directorLint.cinemaScore,
+      uniqueScales: directorLint.uniqueScales,
+      warningCounts: directorLint.warningCounts,
+      warnings: directorLint.warnings,
     },
     shots: shotReports,
     overviewSheet,

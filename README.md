@@ -67,15 +67,41 @@ node src/cli.mjs remove-slot muse4
 * **末尾多帧择优尾帧提取 (`extractLastFrame`)**：自动抽取末尾窗口 5 帧并经 FFmpeg `blurdetect` 与亮度体检，优先挑选最锐利、无运镜拖影的非黑帧作为下一镜接力锚点。
 * **720P 升 1080P/4K 画质超分 (`studio_upscale_video` / `cli.mjs upscale`)**：通过 `google-colab-cli` 自动调度 Colab GPU 运行 Real-ESRGAN（真人 `live` -> `realesr-general-x4v3`、漫剧 `anime` -> `realesr-animevideov3`，完成后自动停机释放算力），离线支持本地 FFmpeg Lanczos + CAS 锐化保底。
 * **VoxCPM2 48kHz 配音与无损回灌 (`studio_voiceover` / `studio_remux_audio`)**：支持 30 语种 + 9 种中文方言、音色设计、可控声音克隆与 `stable-ts` 词级字幕时间戳（本地 Apple Silicon MPS 与远端 Colab T4 双后端），并通过 `-c:v copy` 无损回灌视频音轨。
+* **导演分镜语法体检 (`studio_lint_storyboard` / `cli.mjs lint`)**：拍前零 Token 检查全集 `shot-manifest.json` 的 6 条电影语法规则（连续正面机位、单镜主角超载、超长口号式台词/无留白、单镜冲突运镜、开启统一 BGM 时漏写 `no music`、连续长镜头节奏单调），给出 0–100 分电影感评分，并支持 `auto_fix: true` 一键补齐纯净环境音约束。
+* **精剪引擎、J-Cut 声先画后与电影感光学调色 (`studio_render` / `studio_run_episode`)**：支持逐镜设置 `trim_in_sec`/`trim_out_sec` 掐头去尾并自动偏移字幕轴；支持逐镜 `transition_to_next: "j_cut"`（源素材有 `trim_in` 余量时执行真 NLE 前滚音轨保持口型 0 漂移，无余量时自动偏移字幕并用精确静音底床锁死成片总长）；内置 `dreamy_warm_bloom` 柔光电影雾感与 `indie_natural` 自然低饱和调色。
+* **情绪化本地 BGM 曲库与按角色声线重配闭环 (`studio_list_bgm` / `studio_dub_shot` / `cli.mjs bgm|dub`)**：支持按情绪标签（如 `nostalgic_warm_piano`、`cny_festive_strings`、`epic_anime_battle` 等）管理本地 `~/.muse-studio/bgm/catalog.json` 曲库，合成时自动淡入淡出与人声侧链闪避；`character-bible.json` 支持为角色绑定 `voice_profile`，一键调用 VoxCPM2 48kHz 表达力重配单镜并把精准词级时间戳写回 `dialogue_cues`。
+* **多引擎 Provider 适配与能力路由层 (`studio_list_providers` / `cli.mjs providers`)**：将视频调度从单一 Muse 网页端解耦，支持 `muse-web`、`seedance-api`（火山引擎 Ark）、`kling-api` 及本地自建 `http-video-api` 网关；API 密钥只读环境变量（零硬编码密钥），内置 HTTPS/localhost 端点安全校验，支持按镜头 `required_capabilities`（如 `2d_3d_hybrid`、`action_fight`）或 `engine_preference` 智能路由与跨引擎容灾接力。
 * **爆款封面生成 (`muse1_cover`)**：自动路由至 `character_modeling` 槽位调用 Muse Image 2 结合主角参考图与大字标题排版输出各集封面。
 
 ```bash
-# 命令行快捷调用示例
+# 1. 拍前分镜语法体检：检查连续正面机位/主角超载/台词留白/冲突运镜，并自动补齐 no music 约束写回 manifest
+node src/cli.mjs lint my-drama --auto-fix
+
+# 2. 登记本地情绪 BGM：把音频入库到 ~/.muse-studio/bgm/ 并打上情绪标签，供合片自动择曲
+node src/cli.mjs bgm add ./warm_piano.mp3 --mood nostalgic_warm_piano --id warm_01
+
+# 3. 单镜角色声线重配：按 character-bible.json 声线档案用 VoxCPM2 重配台词，无损混音并回写精准字幕时间戳
+node src/cli.mjs dub my-drama shot_03 --character hero_01 --emotion "委屈但强装开心"
+
+# 4. 查看多引擎槽位：列出所有已配置引擎（muse-web/seedance-api/kling-api 等）、能力标签、优先级与就绪状态
+node src/cli.mjs providers
+
+# 5. 查看错题本规则：列出全局与项目级已沉淀的防穿帮/防漂移英文铁律
 node src/cli.mjs mistakes list
+
+# 6. 同步错题本到 Muse 记忆：纯文本串行把新增防穿帮规则写入各 Muse 账号原生记忆
 node src/cli.mjs mistakes sync all
+
+# 7. 单片视觉质检拼图：探测视频分辨率/帧率/音轨并生成 3x2 抽帧联系表 PNG 供快速肉眼排错
 node src/cli.mjs inspect ./clip.mp4
-node src/cli.mjs render my-drama --transition fade --bgm ./bgm.mp3 --subtitles
+
+# 8. 一键精剪合片：开启梦幻暖光调色 + 按情绪匹配 BGM（含淡入淡出与人声闪避）+ 0.5s J-Cut + 烧录中文字幕
+node src/cli.mjs render my-drama --look dreamy_warm_bloom --bgm-mood nostalgic_warm_piano --jcut 0.5 --subtitles
+
+# 9. 云端免费 GPU 超分：通过 Colab T4 跑 Real-ESRGAN 将 720p 成片 2 倍超分（真人用 live，漫剧用 anime），完后自动停机
 node src/cli.mjs upscale ./ep01_full.mp4 --preset live --scale 2 --backend colab
+
+# 10. 独立生成 48kHz 方言/情感配音：本地 Apple Silicon MPS 合成 WAV 并同步导出词级 .srt 字幕
 node src/cli.mjs voiceover --text "这是一段四川话旁白" --control "年轻男声，四川话，语速轻快" --backend local
 ```
 

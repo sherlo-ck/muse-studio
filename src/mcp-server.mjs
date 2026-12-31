@@ -13,7 +13,10 @@ import {
   updateConcurrencyConfig,
   updateSlotConfig,
 } from "./config.mjs";
+import { dubShotDialogue, listBgmTracks, registerBgmTrack } from "./audio-director.mjs";
+import { lintStoryboardManifest } from "./director-linter.mjs";
 import { exportVerticalSpinoff, extractLastFrame, renderProject } from "./ffmpeg-render.mjs";
+import { listConfiguredProviders } from "./providers/router.mjs";
 import { upscaleVideo } from "./upscale-colab.mjs";
 import { generateVoiceover, remuxAudioToVideo } from "./voiceover.mjs";
 import { runEpisodePipeline } from "./episode-pipeline.mjs";
@@ -147,6 +150,12 @@ server.registerTool(
       label: z.string().optional(),
       role: z.string().optional(),
       default_media_kind: z.enum(["image", "video", "any", "none"]).optional(),
+      provider: z.enum(["muse-web", "seedance-api", "kling-api", "http-video-api"]).optional(),
+      capabilities: z.array(z.string()).optional(),
+      priority: z.number().int().min(1).max(999).optional(),
+      api_key_env: z.string().regex(/^[A-Z0-9_]+$/).optional(),
+      api_base_url: z.string().optional(),
+      model: z.string().optional(),
       permission_prompt_policy: z.enum(["deny", "allow_once", "allow_task", "manual"]).optional(),
       email: z.string().optional(),
       proxy: z.string().optional(),
@@ -192,8 +201,14 @@ server.registerTool(
       "Register a new Muse account slot (e.g. muse4, muse5, storyboard, b_roll) in config/accounts.json with its own isolated persistent Chrome profile, role, prompt prefix, and optional proxy.",
     inputSchema: {
       slot: SlotIdSchema,
-      email: z.string().min(1),
+      email: z.string().optional().default(""),
       role: z.string().optional().default("general"),
+      provider: z.enum(["muse-web", "seedance-api", "kling-api", "http-video-api"]).optional().default("muse-web"),
+      capabilities: z.array(z.string()).optional(),
+      priority: z.number().int().min(1).max(999).optional(),
+      api_key_env: z.string().regex(/^[A-Z0-9_]+$/).optional(),
+      api_base_url: z.string().optional(),
+      model: z.string().optional(),
       label: z.string().optional(),
       proxy: z.string().optional().default(""),
       default_media_kind: z.enum(["image", "video", "any", "none"]).optional().default("any"),
@@ -290,6 +305,14 @@ server.registerTool(
           appearance: z.string().optional(),
           wardrobe: z.string().optional(),
           voice_style: z.string().optional(),
+          voice_profile: z
+            .object({
+              reference_audio: z.string().optional(),
+              prompt_audio: z.string().optional(),
+              prompt_text: z.string().optional(),
+              default_control: z.string().optional(),
+            })
+            .optional(),
           reference_images: z.array(z.string()).optional(),
         })
         .optional(),
@@ -327,6 +350,15 @@ server.registerTool(
           duration_sec: z.number().int().min(4).max(30).optional(),
           chain_from_prev: z.boolean().optional().describe("Auto-prepend previous shot's last_frame_path when running studio_run_episode"),
           camera: z.string().optional(),
+          shot_scale: z.enum(["ECU", "CU", "MCU", "MS", "WS", "OTS", "BACK_FOLLOW"]).optional(),
+          focus_characters: z.array(z.string()).optional(),
+          trim_in_sec: z.number().min(0).optional(),
+          trim_out_sec: z.number().positive().optional(),
+          transition_to_next: z.enum(["hard_cut", "fade", "dissolve", "j_cut", "l_cut", "none"]).optional(),
+          j_cut_lead_sec: z.number().min(0.1).max(1.5).optional(),
+          look_grade: z.enum(["none", "dreamy_warm_bloom", "indie_natural"]).optional(),
+          engine_preference: z.string().optional(),
+          required_capabilities: z.array(z.string()).optional(),
           dialogue: z.string().optional(),
           dialogue_start_sec: z.number().min(0).optional(),
           dialogue_end_sec: z.number().positive().optional(),
@@ -689,10 +721,13 @@ server.registerTool(
       match_source_fps: z.boolean().optional().default(true).describe("Preserve source clip native FPS (e.g. 24fps) to avoid frame duplication judder"),
       normalize_audio: z.boolean().optional().default(true),
       crf: z.number().int().min(12).max(28).optional().default(18),
-      transition: z.enum(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]).optional().default("none"),
+      transition: z.enum(["none", "hard_cut", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright", "j_cut"]).optional().default("none"),
       transition_sec: z.number().min(0.1).max(2.0).optional().default(0.4),
+      j_cut_lead_sec: z.number().min(0.1).max(1.5).optional().default(0.5),
+      look_grade: z.enum(["none", "dreamy_warm_bloom", "indie_natural"]).optional().default("none"),
       bgm_path: z.string().optional().describe("Optional background music audio file (.mp3/.wav/.m4a)"),
-      bgm_volume: z.number().min(0.02).max(1.0).optional().default(0.18),
+      bgm_mood: z.string().optional().describe("Optional BGM mood tag resolved from ~/.muse-studio/bgm/catalog.json when bgm_path is omitted"),
+      bgm_volume: z.number().min(0.02).max(1.0).optional().describe("Optional BGM volume override (omitted uses catalog track default_volume or 0.18)"),
       bgm_ducking: z.boolean().optional().default(true).describe("Auto-duck BGM volume under voice dialogue via sidechain compression"),
       burn_subtitles: z.boolean().optional().default(false).describe("Burn CJK-safe styled subtitles from srt_path, subtitle_cues, or shot-manifest.json dialogues"),
       srt_path: z.string().optional(),
@@ -728,7 +763,10 @@ server.registerTool(
     crf,
     transition,
     transition_sec,
+    j_cut_lead_sec,
+    look_grade,
     bgm_path,
+    bgm_mood,
     bgm_volume,
     bgm_ducking,
     burn_subtitles,
@@ -752,7 +790,10 @@ server.registerTool(
       crf,
       transition,
       transitionSec: transition_sec,
+      jCutLeadSec: j_cut_lead_sec,
+      lookGrade: look_grade,
       bgmPath: bgm_path,
+      bgmMood: bgm_mood,
       bgmVolume: bgm_volume,
       bgmDucking: bgm_ducking,
       burnSubtitles: burn_subtitles,
@@ -1054,11 +1095,16 @@ server.registerTool(
       max_busy_retries: z.number().int().min(0).max(5).optional().default(2),
       auto_chain_last_frame: z.boolean().optional().default(true),
       auto_render: z.boolean().optional().default(true),
-      transition: z.enum(["none", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]).optional().default("fade"),
+      transition: z.enum(["none", "hard_cut", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright", "j_cut"]).optional().default("none"),
       transition_sec: z.number().min(0.1).max(2.0).optional().default(0.4),
+      j_cut_lead_sec: z.number().min(0.1).max(1.5).optional().default(0.5),
+      look_grade: z.enum(["none", "dreamy_warm_bloom", "indie_natural"]).optional().default("none"),
       bgm_path: z.string().optional(),
-      bgm_volume: z.number().min(0.02).max(1.0).optional().default(0.18),
+      bgm_mood: z.string().optional(),
+      bgm_volume: z.number().min(0.02).max(1.0).optional(),
       bgm_ducking: z.boolean().optional().default(true),
+      preferred_provider: z.string().optional(),
+      allow_cross_provider_failover: z.boolean().optional().default(false),
       burn_subtitles: z.boolean().optional().default(true),
       output_path: z.string().optional(),
       export_vertical_spinoff: z
@@ -1086,9 +1132,14 @@ server.registerTool(
     auto_render,
     transition,
     transition_sec,
+    j_cut_lead_sec,
+    look_grade,
     bgm_path,
+    bgm_mood,
     bgm_volume,
     bgm_ducking,
+    preferred_provider,
+    allow_cross_provider_failover,
     burn_subtitles,
     output_path,
     export_vertical_spinoff,
@@ -1111,9 +1162,14 @@ server.registerTool(
       autoRender: auto_render,
       transition,
       transitionSec: transition_sec,
+      jCutLeadSec: j_cut_lead_sec,
+      lookGrade: look_grade,
       bgmPath: bgm_path,
+      bgmMood: bgm_mood,
       bgmVolume: bgm_volume,
       bgmDucking: bgm_ducking,
+      preferredProvider: preferred_provider,
+      allowCrossProviderFailover: allow_cross_provider_failover,
       burnSubtitles: burn_subtitles,
       renderOutputPath: output_path,
       exportVerticalSpinoff: export_vertical_spinoff,
@@ -1457,6 +1513,156 @@ server.registerTool(
       normalizeLoudness: normalize_loudness,
     });
     return jsonResult(res);
+  }
+);
+
+// 28. Pre-Shoot Zero-Token Director Storyboard Linter
+server.registerTool(
+  "studio_lint_storyboard",
+  {
+    title: "Lint Episode Storyboard Against Cinema Grammar",
+    description:
+      "Audit an episode's shot-manifest.json at zero token cost before shooting: checks shot-scale variety (no 3+ consecutive frontal shots), focal character cap (<=3), colloquial dialogue brevity & 30%+ breathing room, conflicting camera trajectories, and per-clip 'no music' guards for unified BGM.",
+    inputSchema: {
+      project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
+      has_unified_bgm: z.boolean().optional().default(true),
+      auto_fix_no_music: z.boolean().optional().default(false).describe("Persist missing 'no music' guards directly into shot-manifest.json"),
+    },
+  },
+  async ({ project, episode, has_unified_bgm, auto_fix_no_music }) => {
+    const report = lintStoryboardManifest(project, {
+      episode,
+      hasUnifiedBgm: has_unified_bgm,
+      autoFix: auto_fix_no_music,
+    });
+    if (auto_fix_no_music && report.patchedShots.length > 0) {
+      await upsertShots(project, { episode, shots: report.patchedShots });
+    }
+    return jsonResult(report);
+  }
+);
+
+// 29. Local Mood-Tagged BGM Library Manager
+server.registerTool(
+  "studio_list_bgm",
+  {
+    title: "List or Register Mood-Tagged BGM Tracks",
+    description:
+      "Inspect local BGM tracks under ~/.muse-studio/bgm/catalog.json by mood (nostalgic_warm_piano, cny_festive_strings, epic_anime_battle, suspense_indie_ambient, comedy_light_pluck) or register a new local audio track into the library.",
+    inputSchema: {
+      action: z.enum(["list", "register"]).optional().default("list"),
+      mood: z.string().optional(),
+      id: z.string().optional(),
+      file_path: z.string().optional(),
+      title: z.string().optional(),
+      tags: z.array(z.string()).optional(),
+      bpm: z.number().positive().optional(),
+      climax_sec: z.number().min(0).optional(),
+      default_volume: z.number().min(0.02).max(1.0).optional().default(0.18),
+      copy_into_library: z.boolean().optional().default(true),
+    },
+  },
+  async ({ action, mood, id, file_path, title, tags, bpm, climax_sec, default_volume, copy_into_library }) => {
+    if (action === "register") {
+      if (!file_path) throw new Error("file_path is required when action='register'");
+      const res = await registerBgmTrack({
+        id,
+        filePath: file_path,
+        mood: mood || "nostalgic_warm_piano",
+        title,
+        tags,
+        bpm,
+        climaxSec: climax_sec,
+        defaultVolume: default_volume,
+        copyIntoLibrary: copy_into_library,
+      });
+      return jsonResult(res);
+    }
+    return jsonResult(listBgmTracks({ mood: mood || null }));
+  }
+);
+
+// 30. Character-Locked Expressive Dubbing + Auto-Synced Subtitle Writeback (VoxCPM2)
+server.registerTool(
+  "studio_dub_shot",
+  {
+    title: "Dub Shot Dialogue with Character Voice Profile & Sync Subtitles",
+    description:
+      "Re-voice a shot's key dialogue via VoxCPM2 using the character's voice_profile from character-bible.json (or explicit reference audio/control), mix over attenuated scene ambience at start_sec with zero video re-encoding, and write exact synced dialogue_cues back to shot-manifest.json.",
+    inputSchema: {
+      project: z.string().min(1),
+      episode: z.number().int().min(1).optional().default(1),
+      shot_id: z.string().min(1),
+      character_id: z.string().optional(),
+      text: z.string().optional(),
+      control: z.string().optional(),
+      reference_audio: z.string().optional(),
+      prompt_audio: z.string().optional(),
+      prompt_text: z.string().optional(),
+      start_sec: z.number().min(0).optional().default(0),
+      mix_original_audio: z.boolean().optional().default(true),
+      original_audio_volume: z.number().min(0).max(2).optional().default(0.22),
+      backend: z.enum(["local", "colab"]).optional().default("local"),
+      device: z.enum(["auto", "mps", "cpu", "cuda"]).optional().default("auto"),
+      gpu: z.enum(["T4", "L4", "A100"]).optional().default("T4"),
+      seed: z.number().int().optional(),
+      update_manifest: z.boolean().optional().default(true),
+    },
+  },
+  async ({
+    project,
+    episode,
+    shot_id,
+    character_id,
+    text,
+    control,
+    reference_audio,
+    prompt_audio,
+    prompt_text,
+    start_sec,
+    mix_original_audio,
+    original_audio_volume,
+    backend,
+    device,
+    gpu,
+    seed,
+    update_manifest,
+  }) => {
+    const res = await dubShotDialogue({
+      project,
+      episode,
+      shotId: shot_id,
+      characterId: character_id || null,
+      text: text || null,
+      control,
+      referenceAudio: reference_audio || null,
+      promptAudio: prompt_audio || null,
+      promptText: prompt_text,
+      startSec: start_sec,
+      mixOriginalAudio: mix_original_audio,
+      originalAudioVolume: original_audio_volume,
+      backend,
+      device,
+      gpu,
+      seed,
+      updateManifest: update_manifest,
+    });
+    return jsonResult(res);
+  }
+);
+
+// 31. Inspect Multi-Engine Providers & Capabilities
+server.registerTool(
+  "studio_list_providers",
+  {
+    title: "List Configured Video/Image Engine Providers & Capabilities",
+    description:
+      "Inspect all configured slots across muse-web, seedance-api, kling-api, and custom HTTP video gateways, including capability tags, priority order, and live readiness (profile initialized or API key env var set).",
+    inputSchema: {},
+  },
+  async () => {
+    return jsonResult(listConfiguredProviders());
   }
 );
 
