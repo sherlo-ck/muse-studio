@@ -127,8 +127,16 @@ export function recordMistake({
     };
     book.entries[existingIdx] = savedEntry;
   } else {
-    const generatedId =
-      safeId || `mb_${sanitizeFileSegment(category, "rule")}_${String(book.entries.length + 1).padStart(3, "0")}`;
+    const usedIds = new Set(book.entries.map((e) => e.id));
+    let generatedId = safeId;
+    if (!generatedId) {
+      const prefix = `mb_${sanitizeFileSegment(category, "rule")}_`;
+      let seq = book.entries.length + 1;
+      while (usedIds.has(`${prefix}${String(seq).padStart(3, "0")}`)) {
+        seq += 1;
+      }
+      generatedId = `${prefix}${String(seq).padStart(3, "0")}`;
+    }
     savedEntry = {
       id: generatedId,
       scope: resolvedScope,
@@ -268,19 +276,20 @@ export function buildMuseMistakeBlock({
 /**
  * Build a text-only memory-sync prompt to teach a Muse account its mistake book without generating media.
  */
-export function buildMuseMemorySyncPrompt(entries) {
+export function buildMuseMemorySyncPrompt(entries, { ackToken = "" } = {}) {
   const rulesText = entries
     .map((e, idx) => {
       const alt = e.positive_replacement ? ` Preferred alternative: ${e.positive_replacement}` : "";
       return `${idx + 1}. [${e.id} | ${e.category}] ${e.muse_rule}${alt}`;
     })
     .join("\n");
+  const expectedAck = ackToken ? `ACK: rules stored [${ackToken}]` : "ACK: rules stored";
 
   return [
     "STUDIO QUALITY MEMORY UPDATE — DO NOT GENERATE ANY IMAGE OR VIDEO FOR THIS MESSAGE.",
     "Please store and strictly follow these learned visual quality & physics guardrails for all future Muse Image 2 and Muse Video 2 tasks in this account:",
     rulesText,
-    "Reply briefly with 'ACK: rules stored' and nothing else.",
+    `Reply briefly with '${expectedAck}' and nothing else.`,
   ].join("\n\n");
 }
 

@@ -225,8 +225,22 @@ export async function dubShotDialogue({
   if (!shot) {
     throw new Error(`Shot "${shotId}" not found in ${epPaths.manifestPath}`);
   }
-  const sourceVideo = shot.edited_clip_path || shot.clip_path;
-  if (!sourceVideo || !fs.existsSync(sourceVideo)) {
+  const safeShot = sanitizeFileSegment(shotId, "shot");
+  const dubAudioPath = path.join(epPaths.editsDir, `${safeShot}_dub.wav`);
+  const dubVideoPath = path.join(epPaths.editsDir, `${safeShot}_dubbed.mp4`);
+
+  // Avoid reusing our own previous dubbed clip as sourceVideo (which would cause in-place read/write truncation and double-voice mixing)
+  const preferredEdited =
+    shot.edited_clip_path &&
+    path.resolve(shot.edited_clip_path) !== path.resolve(dubVideoPath) &&
+    fs.existsSync(shot.edited_clip_path)
+      ? shot.edited_clip_path
+      : null;
+  const sourceVideo =
+    preferredEdited ||
+    (shot.clip_path && fs.existsSync(shot.clip_path) ? shot.clip_path : null) ||
+    (shot.edited_clip_path && fs.existsSync(shot.edited_clip_path) ? shot.edited_clip_path : null);
+  if (!sourceVideo) {
     throw new Error(`Source video clip for "${shotId}" does not exist on disk.`);
   }
 
@@ -265,10 +279,6 @@ export async function dubShotDialogue({
       ? String(control).trim()
       : charVoice?.default_control || "";
 
-  const safeShot = sanitizeFileSegment(shotId, "shot");
-  const dubAudioPath = path.join(epPaths.editsDir, `${safeShot}_dub.wav`);
-  const dubVideoPath = path.join(epPaths.editsDir, `${safeShot}_dubbed.mp4`);
-
   const vo = await generateVoiceover({
     text: finalText,
     outputPath: dubAudioPath,
@@ -300,7 +310,7 @@ export async function dubShotDialogue({
       await execFileAsync(FFMPEG_BIN, [
         "-y",
         "-i", voWavPath,
-        "-af", `adelay=${delayMs}|${delayMs}`,
+        "-af", `adelay=${delayMs}:all=1`,
         "-ar", "48000",
         delayedWav,
       ]);

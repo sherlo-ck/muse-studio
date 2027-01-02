@@ -10,7 +10,8 @@
   "scripts": {
     "mcp": "node src/mcp-server.mjs",
     "cli": "node src/cli.mjs",
-    "check": "node --check src/*.mjs"
+    "check": "node --check src/*.mjs src/providers/*.mjs",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",

@@ -8,6 +8,7 @@ import {
   findPrimarySlotForRole,
   findSlotsByRole,
   getSlotConfig,
+  redactProxyUrl,
   removeSlotConfig,
   sanitizeFileSegment,
   updateConcurrencyConfig,
@@ -33,6 +34,16 @@ import {
   listMistakes,
   recordMistake,
 } from "./mistake-book.mjs";
+import {
+  VIDEO_REVIEW_RUBRIC,
+  buildMuseHighlightBlock,
+  getReferenceBenchmark,
+  listHighlights,
+  listProjectReviews,
+  recordHighlight,
+  reviewVideoAndRoute,
+  saveReferenceBenchmark,
+} from "./craft-review.mjs";
 import {
   buildSubtitlesFromManifest,
   burnSubtitlesToVideo,
@@ -73,6 +84,7 @@ function slimDispatchResult(res) {
     serialMode: res.serialMode,
     waitedCooldownMs: res.waitedCooldownMs,
     appliedMistakeIds: res.appliedMistakeIds || [],
+    appliedHighlightIds: res.appliedHighlightIds || [],
     resolvedPermissionPrompts: (res.resolvedPermissionPrompts || []).length,
     serviceBusy: Boolean(res.serviceBusy),
     timedOut: Boolean(res.timedOut),
@@ -153,7 +165,7 @@ server.registerTool(
       provider: z.enum(["muse-web", "seedance-api", "kling-api", "http-video-api"]).optional(),
       capabilities: z.array(z.string()).optional(),
       priority: z.number().int().min(1).max(999).optional(),
-      api_key_env: z.string().regex(/^[A-Z0-9_]+$/).optional(),
+      api_key_env: z.string().regex(/^$|^[A-Z][A-Z0-9_]*$/).optional(),
       api_base_url: z.string().optional(),
       model: z.string().optional(),
       permission_prompt_policy: z.enum(["deny", "allow_once", "allow_task", "manual"]).optional(),
@@ -166,7 +178,7 @@ server.registerTool(
   async ({ slot, ...patch }) => {
     const cleanPatch = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
     const updated = updateSlotConfig(slot, cleanPatch);
-    return jsonResult(updated);
+    return jsonResult({ ...updated, proxy: updated.proxy ? redactProxyUrl(updated.proxy) : "" });
   }
 );
 
@@ -206,9 +218,10 @@ server.registerTool(
       provider: z.enum(["muse-web", "seedance-api", "kling-api", "http-video-api"]).optional().default("muse-web"),
       capabilities: z.array(z.string()).optional(),
       priority: z.number().int().min(1).max(999).optional(),
-      api_key_env: z.string().regex(/^[A-Z0-9_]+$/).optional(),
+      api_key_env: z.string().regex(/^$|^[A-Z][A-Z0-9_]*$/).optional(),
       api_base_url: z.string().optional(),
       model: z.string().optional(),
+      permission_prompt_policy: z.enum(["deny", "allow_once", "allow_task", "manual"]).optional(),
       label: z.string().optional(),
       proxy: z.string().optional().default(""),
       default_media_kind: z.enum(["image", "video", "any", "none"]).optional().default("any"),
@@ -218,7 +231,7 @@ server.registerTool(
   },
   async ({ slot, ...data }) => {
     const created = addSlotConfig(slot, data);
-    return jsonResult(created);
+    return jsonResult({ ...created, proxy: created.proxy ? redactProxyUrl(created.proxy) : "" });
   }
 );
 
@@ -641,6 +654,8 @@ server.registerTool(
       project: z.string().optional().describe("Optional project slug/path for scoped mistake-book rule injection"),
       inject_mistakes: z.boolean().optional().default(true),
       mistake_tags: z.array(z.string()).optional().default([]),
+      inject_highlights: z.boolean().optional().default(true),
+      max_highlight_recipes: z.number().int().min(1).max(10).optional().default(3),
       new_chat: z.boolean().optional().default(true),
       use_system_prefix: z.boolean().optional().default(true),
       visible: z.boolean().optional().default(false),
@@ -658,6 +673,8 @@ server.registerTool(
     project,
     inject_mistakes,
     mistake_tags,
+    inject_highlights,
+    max_highlight_recipes,
     new_chat,
     use_system_prefix,
     visible,
@@ -678,6 +695,8 @@ server.registerTool(
       project: project ? resolveProjectDir(project) : null,
       injectMistakes: inject_mistakes,
       mistakeTags: mistake_tags,
+      injectHighlights: inject_highlights,
+      maxHighlightRecipes: max_highlight_recipes,
       newChat: new_chat,
       useSystemPrefix: use_system_prefix,
       visible,
@@ -1105,6 +1124,7 @@ server.registerTool(
       bgm_ducking: z.boolean().optional().default(true),
       preferred_provider: z.string().optional(),
       allow_cross_provider_failover: z.boolean().optional().default(false),
+      auto_fix_no_music: z.boolean().optional().default(true),
       burn_subtitles: z.boolean().optional().default(true),
       output_path: z.string().optional(),
       export_vertical_spinoff: z
@@ -1140,6 +1160,7 @@ server.registerTool(
     bgm_ducking,
     preferred_provider,
     allow_cross_provider_failover,
+    auto_fix_no_music,
     burn_subtitles,
     output_path,
     export_vertical_spinoff,
@@ -1170,6 +1191,7 @@ server.registerTool(
       bgmDucking: bgm_ducking,
       preferredProvider: preferred_provider,
       allowCrossProviderFailover: allow_cross_provider_failover,
+      autoFixNoMusicForBgm: auto_fix_no_music,
       burnSubtitles: burn_subtitles,
       renderOutputPath: output_path,
       exportVerticalSpinoff: export_vertical_spinoff,
@@ -1198,6 +1220,8 @@ server.registerTool(
   async ({ project }) => {
     const packet = buildSeriesResumePacket(project);
     const mistakes = listMistakes({ project: packet.projectDir, includeGlobal: true, activeOnly: true });
+    const highlights = listHighlights({ project: packet.projectDir, includeGlobal: true, activeOnly: true });
+    const refBenchmark = getReferenceBenchmark(packet.projectDir);
     return jsonResult({
       ...packet,
       activeMistakeBook: {
@@ -1209,6 +1233,17 @@ server.registerTool(
           positive_replacement: m.positive_replacement,
         })),
       },
+      activeHighlightBook: {
+        count: highlights.length,
+        recipes: highlights.slice(0, 10).map((h) => ({
+          id: h.id,
+          title: h.title,
+          category: h.category,
+          score: h.score,
+          craft_pattern: h.craft_pattern,
+        })),
+      },
+      referenceBenchmark: refBenchmark?.benchmark || null,
     });
   }
 );
@@ -1663,6 +1698,317 @@ server.registerTool(
   },
   async () => {
     return jsonResult(listConfiguredProviders());
+  }
+);
+
+// 32. Record a high-scoring cinematic craft technique into the Highlight Book (金镜集)
+server.registerTool(
+  "studio_record_highlight",
+  {
+    title: "Record Proven Craft Technique into Muse Highlight Book (金镜集)",
+    description:
+      "Save a high-scoring, proven video/image visual craft recipe (camera arc, transition, parallax, staging, lighting, or hook) into the persistent Highlight Book (金镜集). Future prompts automatically inject matching high-scoring recipes alongside Mistake Book guardrails.",
+    inputSchema: {
+      id: z.string().optional(),
+      scope: z.enum(["global", "project"]).optional().default("global"),
+      project: z.string().optional().describe("Required when scope is project"),
+      media_kind: z.enum(["video", "image", "all"]).optional().default("video"),
+      category: z
+        .enum([
+          "camera_transition",
+          "pacing_suspense",
+          "performance_choreography",
+          "art_lighting",
+          "character_consistency",
+          "framing_composition",
+          "audio_sync",
+          "creative_hook",
+        ])
+        .optional()
+        .default("camera_transition"),
+      score: z.number().min(0).max(10).optional().default(9.0),
+      tags: z.array(z.string()).optional().default([]),
+      title: z.string().optional().default(""),
+      highlight_observed: z.string().min(1).describe("What looked genuinely outstanding in the inspected video/image"),
+      why_it_worked: z.string().optional().default("").describe("Director rationale for why this elevated craft quality"),
+      craft_pattern: z.string().min(1).describe("Concise reusable English prompt pattern injected into future matching shots"),
+      applicable_scenes: z.string().optional().default(""),
+      source_shot: z.string().optional().default(""),
+    },
+  },
+  async ({
+    id,
+    scope,
+    project,
+    media_kind,
+    category,
+    score,
+    tags,
+    title,
+    highlight_observed,
+    why_it_worked,
+    craft_pattern,
+    applicable_scenes,
+    source_shot,
+  }) => {
+    return jsonResult(
+      recordHighlight({
+        id,
+        scope,
+        project,
+        mediaKind: media_kind,
+        category,
+        score,
+        tags,
+        title,
+        highlightObserved: highlight_observed,
+        whyItWorked: why_it_worked,
+        craftPattern: craft_pattern,
+        applicableScenes: applicable_scenes,
+        sourceShot: source_shot,
+      })
+    );
+  }
+);
+
+// 33. List Highlight Book (金镜集) recipes & preview injected block
+server.registerTool(
+  "studio_list_highlights",
+  {
+    title: "List Muse Highlight Book Recipes (金镜集)",
+    description:
+      "Inspect all active global and optional project-scoped high-scoring craft recipes stored in the Highlight Book (金镜集), plus optionally preview the exact positive craft block injected for a sample prompt.",
+    inputSchema: {
+      project: z.string().optional(),
+      media_kind: z.enum(["video", "image", "all", "any"]).optional(),
+      preview_prompt: z.string().optional().describe("Optional prompt text to preview which golden recipes will be injected"),
+    },
+  },
+  async ({ project, media_kind, preview_prompt }) => {
+    const entries = listHighlights({ project: project || null, includeGlobal: true, mediaKind: media_kind || null });
+    const preview = preview_prompt
+      ? buildMuseHighlightBlock({ prompt: preview_prompt, mediaKind: media_kind || "video", project: project || null })
+      : null;
+    return jsonResult({ count: entries.length, entries, preview, rubric: VIDEO_REVIEW_RUBRIC });
+  }
+);
+
+// 34. Save a user-shared reference video benchmark for mandatory post-generation gap comparison
+server.registerTool(
+  "studio_save_reference_benchmark",
+  {
+    title: "Save Reference Video Benchmark Dossier",
+    description:
+      "Persist a user-shared reference video URL/local file and its forensic breakdown (duration, visual style, reveal timing, key techniques, shot timeline) into reference-benchmark.json so every generated video is systematically compared against it.",
+    inputSchema: {
+      project: z.string().min(1),
+      source_url: z.string().optional().default(""),
+      local_path: z.string().optional().default(""),
+      platform: z.string().optional().default(""),
+      title: z.string().optional().default(""),
+      author: z.string().optional().default(""),
+      duration_sec: z.number().positive().optional(),
+      aspect_ratio: z.string().optional().default(""),
+      visual_style: z.string().optional().default(""),
+      bgm_vibe: z.string().optional().default(""),
+      reveal_timing: z.record(z.union([z.number(), z.string()])).optional().default({}),
+      key_techniques: z.array(z.string()).optional().default([]),
+      shot_timeline: z.array(z.record(z.any())).optional().default([]),
+      notes: z.string().optional().default(""),
+    },
+  },
+  async ({
+    project,
+    source_url,
+    local_path,
+    platform,
+    title,
+    author,
+    duration_sec,
+    aspect_ratio,
+    visual_style,
+    bgm_vibe,
+    reveal_timing,
+    key_techniques,
+    shot_timeline,
+    notes,
+  }) => {
+    return jsonResult(
+      saveReferenceBenchmark({
+        project,
+        sourceUrl: source_url,
+        localPath: local_path,
+        platform,
+        title,
+        author,
+        durationSec: duration_sec,
+        aspectRatio: aspect_ratio,
+        visualStyle: visual_style,
+        bgmVibe: bgm_vibe,
+        revealTiming: reveal_timing,
+        keyTechniques: key_techniques,
+        shotTimeline: shot_timeline,
+        notes,
+      })
+    );
+  }
+);
+
+// 35. 8-Dimension Professional Video Review + Auto-Routing to Highlight Book (金镜集) & Mistake Book (错题集) + Reference Gap Analysis
+server.registerTool(
+  "studio_review_video",
+  {
+    title: "Score Video on 8 Professional Dimensions & Auto-Route to Highlight/Mistake Books",
+    description:
+      "Evaluate any generated shot or final master video across 8 professional film/animation dimensions (cinematography_transitions, pacing_suspense, performance_choreography, art_style_consistency, identity_anatomy_physics, framing_composition, audio_visual_sync, originality_hook), automatically route high-scoring craft into the Highlight Book (金镜集) and defects into the Mistake Book (错题集), run mandatory gap comparison whenever a reference video URL was saved for the project, and emit a structured Markdown review scorecard.",
+    inputSchema: {
+      project: z.string().min(1),
+      target_id: z.string().min(1).describe("Shot ID or final render slug (e.g. shot_01_v3 or obsidian_master_v3)"),
+      target_type: z.enum(["shot", "final_master", "edit"]).optional().default("final_master"),
+      video_path: z.string().optional().default(""),
+      scores: z
+        .record(
+          z.union([
+            z.number().min(0).max(10),
+            z.object({
+              score: z.number().min(0).max(10),
+              comment: z.string().optional().default(""),
+            }),
+          ])
+        )
+        .describe(
+          "Scores (1-10) keyed by rubric dimensions: cinematography_transitions, pacing_suspense, performance_choreography, art_style_consistency, identity_anatomy_physics, framing_composition, audio_visual_sync, originality_hook"
+        ),
+      highlights: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            scope: z.enum(["global", "project"]).optional(),
+            category: z
+              .enum([
+                "camera_transition",
+                "pacing_suspense",
+                "performance_choreography",
+                "art_lighting",
+                "character_consistency",
+                "framing_composition",
+                "audio_sync",
+                "creative_hook",
+              ])
+              .optional(),
+            score: z.number().min(0).max(10).optional(),
+            tags: z.array(z.string()).optional(),
+            title: z.string().optional(),
+            highlight_observed: z.string().min(1),
+            why_it_worked: z.string().optional(),
+            craft_pattern: z.string().min(1),
+            applicable_scenes: z.string().optional(),
+          })
+        )
+        .optional()
+        .default([]),
+      defects: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            scope: z.enum(["global", "project"]).optional(),
+            category: z
+              .enum([
+                "physics_lighting",
+                "anatomy_hands",
+                "prop_continuity",
+                "action_staging",
+                "audio_lipsync",
+                "identity_wardrobe",
+                "general",
+              ])
+              .optional(),
+            severity: z.enum(["critical", "high", "medium"]).optional(),
+            tags: z.array(z.string()).optional(),
+            defect_observed: z.string().min(1),
+            root_cause: z.string().optional(),
+            muse_rule: z.string().min(1),
+            positive_replacement: z.string().optional(),
+          })
+        )
+        .optional()
+        .default([]),
+      reference_comparison: z
+        .object({
+          summary: z.string().optional().default(""),
+          matched_or_surpassed: z.array(z.string()).optional().default([]),
+          gaps_vs_reference: z
+            .array(
+              z.object({
+                dimension: z.string().optional().default("general"),
+                reference_behavior: z.string().min(1),
+                our_behavior: z.string().min(1),
+                gap_severity: z.enum(["critical", "high", "medium", "low"]).optional().default("medium"),
+                fix_action: z.string().min(1),
+              })
+            )
+            .optional()
+            .default([]),
+        })
+        .optional(),
+      verdict: z.string().optional().default(""),
+      auto_route_highlights: z.boolean().optional().default(true),
+      auto_route_mistakes: z.boolean().optional().default(true),
+      default_highlight_scope: z.enum(["global", "project"]).optional().default("global"),
+      default_mistake_scope: z.enum(["global", "project"]).optional().default("global"),
+    },
+  },
+  async ({
+    project,
+    target_id,
+    target_type,
+    video_path,
+    scores,
+    highlights,
+    defects,
+    reference_comparison,
+    verdict,
+    auto_route_highlights,
+    auto_route_mistakes,
+    default_highlight_scope,
+    default_mistake_scope,
+  }) => {
+    return jsonResult(
+      reviewVideoAndRoute({
+        project,
+        targetId: target_id,
+        targetType: target_type,
+        videoPath: video_path,
+        scores,
+        highlights,
+        defects,
+        referenceComparison: reference_comparison || null,
+        verdict,
+        autoRouteHighlights: auto_route_highlights,
+        autoRouteMistakes: auto_route_mistakes,
+        defaultHighlightScope: default_highlight_scope,
+        defaultMistakeScope: default_mistake_scope,
+      })
+    );
+  }
+);
+
+// 36. List Project Video Review Scorecards & Reference Benchmark
+server.registerTool(
+  "studio_list_reviews",
+  {
+    title: "List Project Video Scorecards & Benchmark Comparisons",
+    description:
+      "Retrieve all historical 8-dimension video scorecards, Highlight/Mistake routing counts, Markdown report paths, and any attached reference video benchmark for a project.",
+    inputSchema: {
+      project: z.string().min(1),
+    },
+  },
+  async ({ project }) => {
+    return jsonResult({
+      ...listProjectReviews(project),
+      rubric: VIDEO_REVIEW_RUBRIC,
+    });
   }
 );
 

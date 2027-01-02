@@ -1,20 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
-import { sanitizeFileSegment } from "../config.mjs";
+import { assertSafeAttachmentFile, sanitizeFileSegment } from "../config.mjs";
 import { buildMuseMistakeBlock } from "../mistake-book.mjs";
-import { assertSafeRemoteMediaUrl, assertValidApiBaseUrl, normalizeProviderResult } from "./base.mjs";
+import { buildMuseHighlightBlock } from "../craft-review.mjs";
+import { assertSafeRemoteMediaUrlAsync, assertValidApiBaseUrl, normalizeProviderResult } from "./base.mjs";
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024;
 const API_REQUEST_TIMEOUT_MS = 45000;
 const DOWNLOAD_TIMEOUT_MS = 180000;
+const LOCAL_GATEWAY_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function fileToDataUri(filePath) {
-  const abs = path.resolve(filePath);
+  const abs = assertSafeAttachmentFile(filePath, { allowedKinds: ["image"] });
   const stat = fs.statSync(abs);
   if (stat.size > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Reference image "${abs}" (${stat.size} bytes) exceeds ${MAX_ATTACHMENT_BYTES} byte upload limit.`);
@@ -25,16 +27,16 @@ function fileToDataUri(filePath) {
       ? "image/png"
       : ext === ".webp"
         ? "image/webp"
-        : ext === ".jpg" || ext === ".jpeg"
-          ? "image/jpeg"
-          : "application/octet-stream";
+        : ext === ".gif"
+          ? "image/gif"
+          : "image/jpeg";
   const b64 = fs.readFileSync(abs).toString("base64");
   return `data:${mime};base64,${b64}`;
 }
 
 function getApiKeyForSlot(slotCfg, defaultEnvName) {
   const envName = String(slotCfg.api_key_env || defaultEnvName || "").trim();
-  if (!envName || !/^[A-Z0-9_]+$/.test(envName)) {
+  if (!envName || !/^[A-Z][A-Z0-9_]*$/.test(envName)) {
     throw new Error(`Invalid api_key_env "${envName}" on slot "${slotCfg.slotId}".`);
   }
   const key = process.env[envName];
@@ -45,7 +47,7 @@ function getApiKeyForSlot(slotCfg, defaultEnvName) {
 }
 
 async function fetchWithValidatedRedirects(initialUrl, { allowLocalhost = false, timeoutMs = DOWNLOAD_TIMEOUT_MS, maxRedirects = 4 } = {}) {
-  let currentUrl = assertSafeRemoteMediaUrl(initialUrl, { allowLocalhost });
+  let currentUrl = await assertSafeRemoteMediaUrlAsync(initialUrl, { allowLocalhost });
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const res = await fetch(currentUrl, {
       redirect: "manual",
@@ -57,7 +59,7 @@ async function fetchWithValidatedRedirects(initialUrl, { allowLocalhost = false,
         throw new Error(`Remote media redirect (${res.status}) missing Location header`);
       }
       const nextUrl = new URL(location, currentUrl).href;
-      currentUrl = assertSafeRemoteMediaUrl(nextUrl, { allowLocalhost });
+      currentUrl = await assertSafeRemoteMediaUrlAsync(nextUrl, { allowLocalhost });
       continue;
     }
     return { res, finalUrl: currentUrl };
@@ -142,7 +144,7 @@ async function runSeedanceApi({
     }
   }
 
-  const isLocalGateway = /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(baseUrl);
+  const isLocalGateway = LOCAL_GATEWAY_RE.test(baseUrl);
   const createRes = await fetch(baseUrl, {
     method: "POST",
     redirect: "error",
@@ -174,14 +176,57 @@ async function runSeedanceApi({
   }
 
   const deadline = Date.now() + timeoutMs;
+  let transientPollErrors = 0;
   while (Date.now() < deadline) {
     await sleep(4000);
-    const pollRes = await fetch(`${baseUrl}/${encodeURIComponent(taskId)}`, {
-      redirect: "error",
-      signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
-      headers: { Authorization: `Bearer ${key}` },
-    });
+    let pollRes;
+    try {
+      pollRes = await fetch(`${baseUrl}/${encodeURIComponent(taskId)}`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+        headers: { Authorization: `Bearer ${key}` },
+      });
+    } catch (netErr) {
+      transientPollErrors += 1;
+      if (transientPollErrors >= 5) {
+        return normalizeProviderResult({
+          slotId: slotCfg.slotId,
+          provider: "seedance-api",
+          elapsedSec: (Date.now() - startedAt) / 1000,
+          serviceBusy: true,
+          assistantText: `Seedance poll network error: ${netErr.message}`,
+          rawMeta: { taskId },
+        });
+      }
+      continue;
+    }
     const pollJson = await pollRes.json().catch(() => ({}));
+    if (!pollRes.ok) {
+      if (pollRes.status === 429 || pollRes.status >= 500) {
+        transientPollErrors += 1;
+        if (transientPollErrors >= 5) {
+          return normalizeProviderResult({
+            slotId: slotCfg.slotId,
+            provider: "seedance-api",
+            elapsedSec: (Date.now() - startedAt) / 1000,
+            serviceBusy: true,
+            quotaExceeded: pollRes.status === 429,
+            assistantText: pollJson?.error?.message || `Seedance poll HTTP ${pollRes.status}`,
+            rawMeta: { taskId, status: pollRes.status },
+          });
+        }
+        continue;
+      }
+      return normalizeProviderResult({
+        slotId: slotCfg.slotId,
+        provider: "seedance-api",
+        elapsedSec: (Date.now() - startedAt) / 1000,
+        quotaExceeded: pollRes.status === 402,
+        assistantText: pollJson?.error?.message || `Seedance poll failed with HTTP ${pollRes.status}`,
+        rawMeta: { taskId, status: pollRes.status },
+      });
+    }
+    transientPollErrors = 0;
     const status = String(pollJson.status || pollJson.data?.status || "").toLowerCase();
     if (status === "succeeded" || status === "completed" || status === "success") {
       const videoUrl =
@@ -249,9 +294,9 @@ async function runKlingApi({
     duration: String(durationSec <= 5 ? 5 : 10),
     aspect_ratio: aspectRatio,
   };
-  const isLocalGateway = /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(rootUrl);
+  const isLocalGateway = LOCAL_GATEWAY_RE.test(rootUrl);
   const readBoundedB64 = (filePath) => {
-    const abs = path.resolve(filePath);
+    const abs = assertSafeAttachmentFile(filePath, { allowedKinds: ["image"] });
     const stat = fs.statSync(abs);
     if (stat.size > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Reference image "${abs}" (${stat.size} bytes) exceeds ${MAX_ATTACHMENT_BYTES} byte upload limit.`);
@@ -295,14 +340,57 @@ async function runKlingApi({
   }
 
   const deadline = Date.now() + timeoutMs;
+  let transientPollErrors = 0;
   while (Date.now() < deadline) {
     await sleep(4000);
-    const pollRes = await fetch(`${endpoint}/${encodeURIComponent(taskId)}`, {
-      redirect: "error",
-      signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
-      headers: { Authorization: `Bearer ${key}` },
-    });
+    let pollRes;
+    try {
+      pollRes = await fetch(`${endpoint}/${encodeURIComponent(taskId)}`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+        headers: { Authorization: `Bearer ${key}` },
+      });
+    } catch (netErr) {
+      transientPollErrors += 1;
+      if (transientPollErrors >= 5) {
+        return normalizeProviderResult({
+          slotId: slotCfg.slotId,
+          provider: "kling-api",
+          elapsedSec: (Date.now() - startedAt) / 1000,
+          serviceBusy: true,
+          assistantText: `Kling poll network error: ${netErr.message}`,
+          rawMeta: { taskId },
+        });
+      }
+      continue;
+    }
     const pollJson = await pollRes.json().catch(() => ({}));
+    if (!pollRes.ok) {
+      if (pollRes.status === 429 || pollRes.status >= 500) {
+        transientPollErrors += 1;
+        if (transientPollErrors >= 5) {
+          return normalizeProviderResult({
+            slotId: slotCfg.slotId,
+            provider: "kling-api",
+            elapsedSec: (Date.now() - startedAt) / 1000,
+            serviceBusy: true,
+            quotaExceeded: pollRes.status === 429,
+            assistantText: pollJson?.message || `Kling poll HTTP ${pollRes.status}`,
+            rawMeta: { taskId, status: pollRes.status },
+          });
+        }
+        continue;
+      }
+      return normalizeProviderResult({
+        slotId: slotCfg.slotId,
+        provider: "kling-api",
+        elapsedSec: (Date.now() - startedAt) / 1000,
+        quotaExceeded: pollRes.status === 402,
+        assistantText: pollJson?.message || `Kling poll failed with HTTP ${pollRes.status}`,
+        rawMeta: { taskId, status: pollRes.status },
+      });
+    }
+    transientPollErrors = 0;
     const status = String(pollJson.data?.task_status || pollJson.status || "").toLowerCase();
     if (status === "succeed" || status === "succeeded" || status === "completed") {
       const videoUrl =
@@ -356,10 +444,13 @@ export async function executeHttpVideoApiTask({
   mistakeTags = [],
   injectMistakes = true,
   maxMistakeRules = 6,
+  injectHighlights = true,
+  maxHighlightRecipes = 3,
   timeoutMs,
 }) {
-  let finalPrompt = prompt;
+  const promptBlocks = [];
   let appliedMistakeIds = [];
+  let appliedHighlightIds = [];
   if (injectMistakes) {
     const built = buildMuseMistakeBlock({
       prompt,
@@ -369,10 +460,25 @@ export async function executeHttpVideoApiTask({
       maxRules: maxMistakeRules,
     });
     if (built.blockText) {
-      finalPrompt = `${built.blockText}\n\n${prompt}`;
+      promptBlocks.push(built.blockText);
       appliedMistakeIds = built.appliedIds;
     }
   }
+  if (injectHighlights) {
+    const builtHl = buildMuseHighlightBlock({
+      prompt,
+      mediaKind: "video",
+      project,
+      tags: mistakeTags,
+      maxRecipes: maxHighlightRecipes,
+    });
+    if (builtHl.blockText) {
+      promptBlocks.push(builtHl.blockText);
+      appliedHighlightIds = builtHl.appliedIds;
+    }
+  }
+  promptBlocks.push(prompt);
+  const finalPrompt = promptBlocks.join("\n\n");
 
   const effectiveTimeout = timeoutMs || slotCfg.timeout_ms || 300000;
   const res =
@@ -383,5 +489,6 @@ export async function executeHttpVideoApiTask({
   return {
     ...res,
     appliedMistakeIds,
+    appliedHighlightIds,
   };
 }

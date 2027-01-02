@@ -13,6 +13,76 @@ const SLOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const RESERVED_KEYS = new Set(["__proto__", "prototype", "constructor", "toString", "valueOf"]);
 const ALLOWED_PROXY_RE = /^(https?|socks5h?):\/\/[^\s]+$/i;
 const ALLOWED_PERMISSION_POLICIES = new Set(["deny", "allow_once", "allow_task", "manual"]);
+const IMAGE_ATTACHMENT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+const VIDEO_ATTACHMENT_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".m4v"]);
+const AUDIO_ATTACHMENT_EXTS = new Set([".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"]);
+
+export function assertNoControlCharsInPath(filePath, label = "path") {
+  const val = String(filePath || "");
+  if (/[\r\n\0]/.test(val)) {
+    throw new Error(`Invalid ${label}: control characters (CR/LF/NUL) are not allowed.`);
+  }
+  return val;
+}
+
+export function assertSafeAttachmentFile(filePath, { allowedKinds = ["image", "video"] } = {}) {
+  assertNoControlCharsInPath(filePath, "attachment path");
+  const abs = path.resolve(filePath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`Attachment not found: ${abs}`);
+  }
+  const stat = fs.statSync(abs);
+  if (!stat.isFile()) {
+    throw new Error(`Attachment is not a regular file: ${abs}`);
+  }
+  const ext = path.extname(abs).toLowerCase();
+  const allowed = new Set();
+  if (allowedKinds.includes("image")) {
+    for (const e of IMAGE_ATTACHMENT_EXTS) allowed.add(e);
+  }
+  if (allowedKinds.includes("video")) {
+    for (const e of VIDEO_ATTACHMENT_EXTS) allowed.add(e);
+  }
+  if (allowedKinds.includes("audio")) {
+    for (const e of AUDIO_ATTACHMENT_EXTS) allowed.add(e);
+  }
+  if (!allowed.has(ext)) {
+    throw new Error(
+      `Blocked attachment "${path.basename(abs)}": unsupported extension "${ext || "(none)"}". Allowed: ${Array.from(allowed).join(", ")}`
+    );
+  }
+  return abs;
+}
+
+export function redactProxyUrl(proxy) {
+  if (!proxy) return "";
+  try {
+    const u = new URL(proxy);
+    if (u.username || u.password) {
+      u.username = "***";
+      u.password = "***";
+      return u.href.replace(/\/$/, "");
+    }
+    return proxy;
+  } catch {
+    return String(proxy).replace(/\/\/[^/\s@]+@/, "//***:***@");
+  }
+}
+
+export function writeTextAtomic(filePath, text, { mode } = {}) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  const opts = mode ? { encoding: "utf8", mode } : { encoding: "utf8" };
+  fs.writeFileSync(tmpPath, text, opts);
+  if (mode) {
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // ignore chmod errors on non-POSIX filesystems
+    }
+  }
+  fs.renameSync(tmpPath, filePath);
+}
 
 export function normalizePermissionPolicy(policy, fallback = "deny") {
   const val = String(policy || "").trim().toLowerCase();
@@ -125,7 +195,7 @@ export function loadAccountsConfig() {
 
   fs.mkdirSync(projectsRoot, { recursive: true });
   fs.mkdirSync(profilesRoot, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(logsRoot, { recursive: true });
+  fs.mkdirSync(logsRoot, { recursive: true, mode: 0o700 });
 
   return {
     ...raw,
@@ -279,6 +349,9 @@ export function addSlotConfig(slotId, slotData) {
     ...(slotData.api_key_env ? { api_key_env: assertValidEnvVarName(slotData.api_key_env) } : {}),
     ...(slotData.api_base_url ? { api_base_url: assertValidApiBaseUrl(slotData.api_base_url) } : {}),
     ...(slotData.model ? { model: String(slotData.model).trim() } : {}),
+    ...(slotData.permission_prompt_policy
+      ? { permission_prompt_policy: normalizePermissionPolicy(slotData.permission_prompt_policy, "deny") }
+      : {}),
     proxy: assertValidProxy(slotData.proxy || ""),
     timeout_ms: slotData.timeout_ms || 300000,
     default_media_kind: slotData.default_media_kind || "any",

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { resolveBgmForMood } from "./audio-director.mjs";
-import { resolveBinary } from "./config.mjs";
+import { assertNoControlCharsInPath, resolveBinary } from "./config.mjs";
 import { ALLOWED_LOOK_GRADES } from "./director-linter.mjs";
 import { formatEpisodeTag, readShotManifest, resolveEpisodePaths, resolveProjectDir, upsertShots } from "./project.mjs";
 import {
@@ -27,7 +27,8 @@ const RESOLUTION_MAP = {
   "21:9": { width: 2520, height: 1080 },
 };
 
-const ALLOWED_TRANSITIONS = new Set(["none", "hard_cut", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright", "j_cut"]);
+const ALLOWED_TRANSITIONS = new Set(["none", "hard_cut", "fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright", "j_cut", "l_cut"]);
+const ALLOWED_XFADE_TRANSITIONS = new Set(["fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"]);
 const ALLOWED_VERTICAL_BG = new Set(["blur", "black"]);
 
 function buildLookGradeFilterComplex(baseFilter, lookGrade = "none") {
@@ -477,6 +478,7 @@ export async function renderProject({
   }
 
   for (const clip of resolvedClips) {
+    assertNoControlCharsInPath(clip, "clip path");
     if (!fs.existsSync(clip)) {
       throw new Error(`Clip file does not exist: ${clip}`);
     }
@@ -542,11 +544,11 @@ export async function renderProject({
         args.push("-ss", trimIn.toFixed(3));
       }
       args.push("-i", src);
-      if (trimOut !== null) {
-        args.push("-t", Math.max(0.2, trimOut - trimIn).toFixed(3));
-      }
       if (!withAudio) {
         args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
+      }
+      if (trimOut !== null) {
+        args.push("-t", Math.max(0.2, trimOut - trimIn).toFixed(3));
       }
       if (lookComplex) {
         args.push("-filter_complex", lookComplex, "-map", "[vout]");
@@ -584,17 +586,17 @@ export async function renderProject({
       clipTrimIns.push(trimIn);
     }
 
-    // Step 2: Concatenate clips (supports hard_cut, J-Cut audio pre-lap, and xfade/acrossfade)
+    // Step 2: Concatenate clips (supports hard_cut, J-Cut audio pre-lap, and validated xfade/acrossfade)
     const minDur = Math.min(...clipDurations);
     const edgeModes = [];
     for (let i = 0; i < normalizedClips.length - 1; i += 1) {
-      const perShotMode = clipEntries[i]?.shot?.transition_to_next;
-      const mode = perShotMode || (transition === "none" ? "hard_cut" : transition);
+      const rawPerShotMode = clipEntries[i]?.shot?.transition_to_next;
+      const safePerShotMode =
+        rawPerShotMode && ALLOWED_TRANSITIONS.has(String(rawPerShotMode)) ? String(rawPerShotMode) : null;
+      const mode = safePerShotMode || (transition === "none" ? "hard_cut" : transition);
       edgeModes.push(mode);
     }
-    const hasAnyVisualXfade = edgeModes.some((m) =>
-      ["fade", "dissolve", "wipeleft", "wiperight", "smoothleft", "smoothright"].includes(m)
-    );
+    const hasAnyVisualXfade = edgeModes.some((m) => ALLOWED_XFADE_TRANSITIONS.has(m));
     const hasAnyJCut = edgeModes.some((m) => m === "j_cut");
     const useXfade = hasAnyVisualXfade && normalizedClips.length > 1 && transitionSec > 0 && minDur > transitionSec * 2.2;
     const effectiveTransitionSec = useXfade ? transitionSec : 0;
@@ -629,9 +631,9 @@ export async function renderProject({
 
       for (let i = 1; i < normalizedClips.length; i += 1) {
         const edgeMode = edgeModes[i - 1];
-        const isHard = edgeMode === "hard_cut" || edgeMode === "none" || edgeMode === "j_cut" || edgeMode === "l_cut";
-        const edgeFade = isHard ? 0.04 : effectiveTransitionSec;
-        const xfadeName = isHard ? "fade" : edgeMode;
+        const isVisualXfade = ALLOWED_XFADE_TRANSITIONS.has(edgeMode);
+        const edgeFade = isVisualXfade ? effectiveTransitionSec : 0.04;
+        const xfadeName = isVisualXfade ? edgeMode : "fade";
         const offset = Math.max(0.05, cumulative - edgeFade);
         const nextV = i === normalizedClips.length - 1 ? "[vout]" : `[vx${i}]`;
         const nextA = i === normalizedClips.length - 1 ? "[aout]" : `[ax${i}]`;
@@ -666,10 +668,15 @@ export async function renderProject({
       );
       await runFfmpeg(args);
     } else if (hasAnyJCut) {
-      // Lossless video hard-cut concatenation + true J-Cut audio timeline where incoming clips pre-lap by j_cut_lead_sec
+      // Lossless video hard-cut concatenation + true J-Cut audio timeline where incoming clips with pre-roll trim_in pre-lap by j_cut_lead_sec
       const videoOnlyPath = path.join(tmpDir, "video_concat.mp4");
       const listFile = path.join(tmpDir, "concat.txt");
-      const listBody = normalizedClips.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+      const listBody = normalizedClips
+        .map((p) => {
+          assertNoControlCharsInPath(p, "concat clip path");
+          return `file '${p.replace(/'/g, "'\\''")}'`;
+        })
+        .join("\n");
       fs.writeFileSync(listFile, `${listBody}\n`, "utf8");
       await runFfmpeg([
         "-y",
@@ -701,7 +708,6 @@ export async function renderProject({
 
         let audioSourcePath = normalizedClips[i];
         let appliedLeadSec = 0;
-        let subtitleAudioLeadSec = 0;
 
         if (requestedLead > 0 && clipTrimIns[i] >= 0.1 && clipHasAudio[i]) {
           // True NLE J-Cut: pull real pre-roll audio before trim_in so lip-sync stays 100% locked to the visual cut
@@ -725,28 +731,25 @@ export async function renderProject({
           ]);
           audioSourcePath = preRollAudioPath;
           appliedLeadSec = preRoll;
-          subtitleAudioLeadSec = 0;
-        } else if (requestedLead > 0) {
-          // Source has no trim_in pre-roll: shift incoming clip audio earlier and record offset for subtitle alignment
-          appliedLeadSec = Math.min(requestedLead, videoCursor);
-          subtitleAudioLeadSec = appliedLeadSec;
         }
+        // When source has no trim_in pre-roll, do NOT shift synced audio earlier (which would break lip-sync & leave trailing silence); keep 0 lead with smooth cut fade-in.
 
         clipTimeline.push({
           shot_id: clipEntries[i]?.shot?.shot_id || `shot_${String(i + 1).padStart(2, "0")}`,
           trimInSec: clipTrimIns[i],
           trimmedDuration: clipDurations[i],
           timelineStartSec: Number(videoCursor.toFixed(3)),
-          audioLeadSec: Number(subtitleAudioLeadSec.toFixed(3)),
+          audioLeadSec: 0,
+          jCutAppliedSec: Number(appliedLeadSec.toFixed(3)),
         });
 
         audioArgs.push("-i", audioSourcePath);
         const audioStartSec = Math.max(0, videoCursor - appliedLeadSec);
         const delayMs = Math.round(audioStartSec * 1000);
-        const fadeInDur = appliedLeadSec > 0 ? Math.min(0.25, appliedLeadSec * 0.6) : 0.02;
+        const fadeInDur = appliedLeadSec > 0 ? Math.min(0.25, appliedLeadSec * 0.6) : 0.03;
         const label = `[as${i}]`;
         const fadePart = i > 0 ? `afade=t=in:st=0:d=${fadeInDur.toFixed(3)},` : "";
-        aFilters.push(`[${i + 2}:a]${fadePart}adelay=${delayMs}|${delayMs}${label}`);
+        aFilters.push(`[${i + 2}:a]${fadePart}adelay=${delayMs}:all=1${label}`);
         mixLabels.push(label);
         videoCursor += clipDurations[i];
       }
@@ -776,7 +779,12 @@ export async function renderProject({
         videoCursor += clipDurations[i];
       }
       const listFile = path.join(tmpDir, "concat.txt");
-      const listBody = normalizedClips.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+      const listBody = normalizedClips
+        .map((p) => {
+          assertNoControlCharsInPath(p, "concat clip path");
+          return `file '${p.replace(/'/g, "'\\''")}'`;
+        })
+        .join("\n");
       fs.writeFileSync(listFile, `${listBody}\n`, "utf8");
       await runFfmpeg([
         "-y",
@@ -799,10 +807,11 @@ export async function renderProject({
       const fadeOutSec = Math.min(2.5, assembledDur * 0.25);
       const fadeOutStart = Math.max(0, assembledDur - fadeOutSec);
       const clampedVol = Math.max(0.02, Math.min(1.0, effectiveBgmVolume));
-      const bgmPrep = `[1:a]volume=${clampedVol.toFixed(3)},aresample=48000,atrim=0:${assembledDur.toFixed(3)},afade=t=in:st=0:d=${fadeInSec.toFixed(2)},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutSec.toFixed(2)}[bgm]`;
+      const bgmPrep = `[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${clampedVol.toFixed(3)},atrim=0:${assembledDur.toFixed(3)},afade=t=in:st=0:d=${fadeInSec.toFixed(2)},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutSec.toFixed(2)}[bgm]`;
+      // Step 1 already normalized dialogue to -14 LUFS; avoid a second loudnorm pass that would blow up quiet BGM during silent shots
       const bgmFilter = bgmDucking
-        ? `${bgmPrep};[0:a]asplit=2[voice][sc];[bgm][sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`
-        : `${bgmPrep};[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,loudnorm=I=-14:TP=-1.5:LRA=11[aout]`;
+        ? `${bgmPrep};[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[voice][sc];[bgm][sc]sidechaincompress=threshold=0.04:ratio=6:attack=25:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:normalize=0:dropout_transition=2,alimiter=limit=0.95[aout]`
+        : `${bgmPrep};[0:a]aformat=sample_rates=48000:channel_layouts=stereo[voice];[voice][bgm]amix=inputs=2:duration=first:normalize=0:dropout_transition=2,alimiter=limit=0.95[aout]`;
 
       await runFfmpeg([
         "-y",
@@ -900,6 +909,14 @@ export async function renderProject({
       await upsertShots(projectDir, { episode, finalOutput: targetOut });
     }
 
+    const uniqueEdgeModes = Array.from(new Set(edgeModes));
+    const reportedTransition = useXfade
+      ? uniqueEdgeModes.length === 1
+        ? uniqueEdgeModes[0]
+        : "mixed_xfade"
+      : hasAnyJCut
+        ? "j_cut"
+        : "hard_cut";
     return {
       outputPath: targetOut,
       clipCount: resolvedClips.length,
@@ -909,7 +926,7 @@ export async function renderProject({
       resolution: `${dims.width}x${dims.height}`,
       fps: effectiveFps,
       lookGrade: safeGlobalLook,
-      transition: useXfade ? transition : hasAnyJCut ? "j_cut" : "hard_cut",
+      transition: reportedTransition,
       transitionSec: effectiveTransitionSec,
       bgmMixed: Boolean(absBgm),
       bgmSource: bgmResolved.source,

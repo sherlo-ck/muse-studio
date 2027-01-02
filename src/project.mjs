@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadAccountsConfig, writeJsonAtomic } from "./config.mjs";
+import { assertNoControlCharsInPath, loadAccountsConfig, writeJsonAtomic } from "./config.mjs";
 
 const fileMutationQueues = new Map();
 const RESERVED_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor", "toString", "valueOf"]);
@@ -16,16 +16,104 @@ function sanitizeStringMap(obj) {
   return clean;
 }
 
+function stripUndefinedAndReserved(obj) {
+  const clean = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v !== undefined && !RESERVED_OBJ_KEYS.has(k)) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
+async function acquireJsonFileLock(filePath, timeoutMs = 15000) {
+  const lockPath = `${path.resolve(filePath)}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (cur?.token === token) fs.unlinkSync(lockPath);
+        } catch {
+          // ignore
+        }
+      };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        if (info?.pid && !isProcessAlive(Number(info.pid))) {
+          const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+          try {
+            fs.renameSync(lockPath, stalePath);
+            fs.unlinkSync(stalePath);
+          } catch {
+            // another process already reclaimed it
+          }
+          continue;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 15000) {
+            const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+            try {
+              fs.renameSync(lockPath, stalePath);
+              fs.unlinkSync(stalePath);
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+      await sleep(80);
+    }
+  }
+  throw new Error(`Timed out waiting for JSON file lock: ${lockPath}`);
+}
+
 /**
- * Serialize read-modify-write mutations per JSON file so parallel slots never clobber each other.
+ * Serialize read-modify-write mutations per JSON file across both in-process callers and sibling CLI/MCP processes.
  */
 function withFileLock(filePath, fn) {
   const key = path.resolve(filePath);
   const prev = fileMutationQueues.get(key) || Promise.resolve();
-  const next = prev.then(
-    () => fn(),
-    () => fn()
-  );
+  const run = async () => {
+    const release = await acquireJsonFileLock(key);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+  const next = prev.then(run, run);
   fileMutationQueues.set(key, next.catch(() => {}));
   return next;
 }
@@ -43,6 +131,7 @@ export function resolveProjectDir(projectNameOrPath) {
   if (!projectNameOrPath) {
     throw new Error("project is required");
   }
+  assertNoControlCharsInPath(projectNameOrPath, "project path");
   if (path.isAbsolute(projectNameOrPath)) {
     return path.resolve(projectNameOrPath);
   }
@@ -52,6 +141,7 @@ export function resolveProjectDir(projectNameOrPath) {
 
 export function initProject({ name, title, aspectRatio = "9:16", targetFps = 24, synopsis = "" }) {
   const projectDir = resolveProjectDir(name);
+  const cleanProjectName = path.isAbsolute(name) ? path.basename(projectDir) : String(name).trim();
   const dirs = [
     projectDir,
     path.join(projectDir, "assets", "characters"),
@@ -72,8 +162,8 @@ export function initProject({ name, title, aspectRatio = "9:16", targetFps = 24,
   if (!fs.existsSync(biblePath)) {
     const bible = {
       schema_version: 1,
-      project_name: name,
-      title: title || name,
+      project_name: cleanProjectName,
+      title: title || cleanProjectName,
       synopsis,
       style_guardrails: "",
       characters: [],
@@ -85,8 +175,8 @@ export function initProject({ name, title, aspectRatio = "9:16", targetFps = 24,
   if (!fs.existsSync(manifestPath)) {
     const manifest = {
       schema_version: 1,
-      project_name: name,
-      title: title || name,
+      project_name: cleanProjectName,
+      title: title || cleanProjectName,
       aspect_ratio: aspectRatio,
       target_fps: targetFps,
       shots: [],
@@ -127,15 +217,24 @@ export async function upsertCharacterBible(projectNameOrPath, { styleGuardrails,
     if (character && character.id) {
       const idx = bible.characters.findIndex((c) => c.id === character.id);
       const existing = idx >= 0 ? bible.characters[idx] : {};
+      const cleanChar = stripUndefinedAndReserved(character);
       let mergedRefs = existing.reference_images || [];
-      if (Array.isArray(character.reference_images)) {
+      if (Array.isArray(cleanChar.reference_images)) {
         mergedRefs = replaceReferences
-          ? [...new Set(character.reference_images)]
-          : [...new Set([...mergedRefs, ...character.reference_images])];
+          ? [...new Set(cleanChar.reference_images)]
+          : [...new Set([...mergedRefs, ...cleanChar.reference_images])];
       }
+      const mergedVoiceProfile =
+        cleanChar.voice_profile && typeof cleanChar.voice_profile === "object"
+          ? {
+              ...(existing.voice_profile && typeof existing.voice_profile === "object" ? existing.voice_profile : {}),
+              ...stripUndefinedAndReserved(cleanChar.voice_profile),
+            }
+          : existing.voice_profile;
       const merged = {
         ...existing,
-        ...character,
+        ...cleanChar,
+        ...(mergedVoiceProfile !== undefined ? { voice_profile: mergedVoiceProfile } : {}),
         reference_images: mergedRefs,
         updated_at: new Date().toISOString(),
       };
@@ -375,6 +474,7 @@ export function buildSeriesResumePacket(projectNameOrPath) {
       appearance: c.appearance,
       wardrobe: c.wardrobe,
       voice_style: c.voice_style,
+      voice_profile: c.voice_profile || null,
       reference_images: (c.reference_images || []).filter((p) => fs.existsSync(p)),
     })),
     episodeHistory: episodes.map((e) => ({

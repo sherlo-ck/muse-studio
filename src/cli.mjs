@@ -15,6 +15,7 @@ import {
   syncMistakesToMuseSlot,
 } from "./muse-driver.mjs";
 import { listMistakes } from "./mistake-book.mjs";
+import { VIDEO_REVIEW_RUBRIC, listHighlights, listProjectReviews } from "./craft-review.mjs";
 import { initProject, listProjects, upsertShots } from "./project.mjs";
 import { buildSubtitlesFromManifest, burnSubtitlesToVideo, inspectClipContactSheet, parseSrtFile } from "./subtitle-engine.mjs";
 
@@ -28,6 +29,9 @@ Usage:
   node src/cli.mjs concurrency [--global-serial true|false] [--video-serial true|false] [--task-gap ms] [--video-gap ms] [--busy-cooldown ms]
   node src/cli.mjs mistakes list [project]
   node src/cli.mjs mistakes sync <slotId|all> [project] [--force] [--visible]
+  node src/cli.mjs highlights list [project]
+  node src/cli.mjs reviews list <project>
+  node src/cli.mjs rubric
   node src/cli.mjs add-slot <slotId> <email> [role] [label] [--proxy url]
   node src/cli.mjs remove-slot <slotId>
   node src/cli.mjs login <slotId|all>
@@ -36,12 +40,12 @@ Usage:
   node src/cli.mjs dispatch <slotId> "<prompt>" [--attach path1,path2] [--out dir] [--visible]
   node src/cli.mjs extract-frame <video.mp4> [out.png]
   node src/cli.mjs inspect <video.mp4> [qc_sheet.png]
-  node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]
+  node src/cli.mjs subtitle <project-name> <video.mp4> [out.mp4] [--episode 1] [--srt file.srt]
   node src/cli.mjs lint <project-name> [--episode 1] [--with-bgm] [--fix]
   node src/cli.mjs bgm list [mood] | bgm register <file.mp3> --mood <mood> [--id name] [--title title]
   node src/cli.mjs providers
   node src/cli.mjs dub <project-name> <shot-id> [--char id] [--text "台词"] [--control "..."] [--start 0] [--backend local|colab]
-  node src/cli.mjs render <project-name> [output.mp4] [--transition hard_cut|j_cut|fade] [--look dreamy_warm_bloom|indie_natural] [--bgm music.mp3|--bgm-mood nostalgic_warm_piano] [--subtitles] [--vertical]
+  node src/cli.mjs render <project-name> [output.mp4] [--episode 1] [--transition hard_cut|j_cut|fade] [--look dreamy_warm_bloom|indie_natural] [--bgm music.mp3|--bgm-mood nostalgic_warm_piano] [--subtitles] [--vertical]
   node src/cli.mjs vertical <video.mp4> [out.mp4] [--bg blur|black] [--title "剧名"] [--subtitle "第一集"] [--srt file.srt]
   node src/cli.mjs upscale <video.mp4> [out.mp4] [--preset live|anime] [--scale 2|4] [--height 1080|2160] [--backend colab|local] [--gpu T4]
   node src/cli.mjs voiceover --text "台词" [out.wav] [--control "年轻女声，四川话"] [--ref voice.wav] [--backend local|colab] [--remux video.mp4]
@@ -49,14 +53,28 @@ Usage:
 `);
 }
 
-const BOOL_FLAGS = new Set(["--visible", "--force", "--subtitles", "--vertical", "--mix", "--no-timestamps", "--with-bgm", "--fix"]);
+const BOOL_FLAGS = new Set([
+  "--visible",
+  "--force",
+  "--subtitles",
+  "--vertical",
+  "--mix",
+  "--no-timestamps",
+  "--with-bgm",
+  "--no-bgm",
+  "--fix",
+  "--auto-fix",
+]);
 
 function findFirstPositional(list) {
   for (let i = 0; i < list.length; i += 1) {
     const token = list[i];
     if (token.startsWith("--")) {
       if (!BOOL_FLAGS.has(token)) {
-        i += 1; // skip value of value-taking flag
+        const next = list[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          i += 1; // skip value of value-taking flag
+        }
       }
       continue;
     }
@@ -69,7 +87,14 @@ function parseFlag(list, name) {
   const idx = list.indexOf(name);
   if (idx === -1) return null;
   const val = list[idx + 1];
-  return val !== undefined ? val : null;
+  if (val === undefined || val.startsWith("--")) return null;
+  return val;
+}
+
+function parseFiniteNum(raw, fallback) {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 async function main() {
@@ -133,6 +158,33 @@ async function main() {
       return;
     }
     throw new Error(`Unknown mistakes subcommand: ${sub}`);
+  }
+
+  if (cmd === "highlights") {
+    const sub = args[0] || "list";
+    if (sub === "list") {
+      const project = args[1] && !args[1].startsWith("--") ? args[1] : null;
+      const entries = listHighlights({ project, includeGlobal: true });
+      console.log(JSON.stringify({ count: entries.length, entries }, null, 2));
+      return;
+    }
+    throw new Error(`Unknown highlights subcommand: ${sub}`);
+  }
+
+  if (cmd === "reviews") {
+    const sub = args[0] || "list";
+    if (sub === "list") {
+      const project = args[1];
+      if (!project) throw new Error("Usage: reviews list <project>");
+      console.log(JSON.stringify(listProjectReviews(project), null, 2));
+      return;
+    }
+    throw new Error(`Unknown reviews subcommand: ${sub}`);
+  }
+
+  if (cmd === "rubric") {
+    console.log(JSON.stringify({ dimensions: VIDEO_REVIEW_RUBRIC }, null, 2));
+    return;
   }
 
   if (cmd === "add-slot") {
@@ -217,9 +269,10 @@ async function main() {
     const project = args[0];
     const video = args[1];
     const out = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+    const episode = Math.max(1, Math.floor(parseFiniteNum(parseFlag(args, "--episode"), 1)));
     const srtFile = parseFlag(args, "--srt");
-    if (!project || !video) throw new Error("Usage: subtitle <project-name> <video.mp4> [out.mp4] [--srt file.srt]");
-    const cues = srtFile ? parseSrtFile(srtFile) : await buildSubtitlesFromManifest(project);
+    if (!project || !video) throw new Error("Usage: subtitle <project-name> <video.mp4> [out.mp4] [--episode 1] [--srt file.srt]");
+    const cues = srtFile ? parseSrtFile(srtFile) : await buildSubtitlesFromManifest(project, { episode });
     console.log(JSON.stringify(await burnSubtitlesToVideo({ videoPath: video, cues, outputPath: out }), null, 2));
     return;
   }
@@ -227,7 +280,7 @@ async function main() {
   if (cmd === "lint") {
     const project = args[0];
     if (!project) throw new Error("Usage: lint <project-name> [--episode 1] [--with-bgm] [--fix|--auto-fix]");
-    const episode = Number(parseFlag(args, "--episode") || 1);
+    const episode = Math.max(1, Math.floor(parseFiniteNum(parseFlag(args, "--episode"), 1)));
     const autoFix = args.includes("--fix") || args.includes("--auto-fix");
     const hasUnifiedBgm = args.includes("--with-bgm") || (autoFix && !args.includes("--no-bgm"));
     const report = lintStoryboardManifest(project, { episode, hasUnifiedBgm, autoFix });
@@ -283,13 +336,13 @@ async function main() {
       JSON.stringify(
         await dubShotDialogue({
           project,
-          episode: Number(parseFlag(args, "--episode") || 1),
+          episode: Math.max(1, Math.floor(parseFiniteNum(parseFlag(args, "--episode"), 1))),
           shotId,
           characterId: parseFlag(args, "--char") || parseFlag(args, "--character") || null,
           text: parseFlag(args, "--text") || null,
           control: parseFlag(args, "--control") || parseFlag(args, "--emotion") || null,
           referenceAudio: parseFlag(args, "--ref") || null,
-          startSec: Number(parseFlag(args, "--start") || 0),
+          startSec: Math.max(0, parseFiniteNum(parseFlag(args, "--start"), 0)),
           backend: parseFlag(args, "--backend") || "local",
         }),
         null,
@@ -302,6 +355,7 @@ async function main() {
   if (cmd === "render") {
     const project = args[0];
     const outputPath = args[1] && !args[1].startsWith("--") ? args[1] : undefined;
+    const episode = Math.max(1, Math.floor(parseFiniteNum(parseFlag(args, "--episode"), 1)));
     const transition = parseFlag(args, "--transition") || "none";
     const jCutLeadRaw = parseFlag(args, "--jcut");
     const lookGrade = parseFlag(args, "--look") || "none";
@@ -317,11 +371,12 @@ async function main() {
       JSON.stringify(
         await renderProject({
           project,
+          episode,
           outputPath,
           transition,
-          jCutLeadSec: jCutLeadRaw !== null ? Number(jCutLeadRaw) : 0.5,
+          jCutLeadSec: parseFiniteNum(jCutLeadRaw, 0.5),
           lookGrade,
-          bgmPath: bgmPath && !bgmPath.startsWith("--") ? bgmPath : undefined,
+          bgmPath,
           bgmMood,
           burnSubtitles,
           exportVerticalSpinoff: exportVertical,

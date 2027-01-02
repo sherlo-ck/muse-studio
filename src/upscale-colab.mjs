@@ -125,9 +125,19 @@ MODEL_URLS = {
 
 for fname, url in MODEL_URLS[MODEL_NAME]:
     dst = os.path.join(weights_dir, fname)
-    if not os.path.isfile(dst):
+    if not os.path.isfile(dst) or os.path.getsize(dst) < 1_000_000:
         print(f"[colab-upscale] downloading {fname}...", flush=True)
-        urllib.request.urlretrieve(url, dst)
+        tmp_dst = dst + ".part"
+        urllib.request.urlretrieve(url, tmp_dst)
+        if os.path.getsize(tmp_dst) < 1_000_000:
+            os.remove(tmp_dst)
+            raise RuntimeError(f"Downloaded weight {fname} is unexpectedly small/corrupt.")
+        with open(tmp_dst, "rb") as _wf:
+            head = _wf.read(64).lstrip()
+            if head.startswith(b"<") or head.startswith(b"{"):
+                os.remove(tmp_dst)
+                raise RuntimeError(f"Downloaded weight {fname} appears to be HTML/JSON error instead of PyTorch checkpoint.")
+        os.replace(tmp_dst, dst)
 
 if MODEL_NAME == "realesr-general-x4v3":
     net = SRVGGNetCompact(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=32, upscale=4, act_type="prelu")

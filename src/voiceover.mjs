@@ -15,6 +15,20 @@ const COLAB_BIN = resolveBinary("colab");
 const ALLOWED_GPUS = new Set(["T4", "L4", "G4", "A100", "H100"]);
 const ALLOWED_AUTH_MODES = new Set(["oauth2", "adc"]);
 const ALLOWED_AUDIO_EXTS = new Set([".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"]);
+const ALLOWED_DEVICES = new Set(["auto", "mps", "cpu", "cuda"]);
+const ALLOWED_TIMESTAMP_LEVELS = new Set(["segment", "word", "char"]);
+const SAFE_LANG_RE = /^[a-zA-Z]{2,8}(?:[-_][a-zA-Z0-9]{2,8})?$/;
+
+export function deriveVoiceoverSidecarPaths(targetWavPath) {
+  const abs = path.resolve(targetWavPath);
+  const dir = path.dirname(abs);
+  const ext = path.extname(abs);
+  const stem = ext ? path.basename(abs, ext) : path.basename(abs);
+  return {
+    tsJsonPath: path.join(dir, `${stem}.timestamps.json`),
+    srtOutPath: path.join(dir, `${stem}.srt`),
+  };
+}
 
 function pyBool(val) {
   return val ? "True" : "False";
@@ -52,12 +66,12 @@ async function videoHasAudioStream(filePath) {
   }
 }
 
-function formatSrtTime(sec) {
-  const safe = Math.max(0, Number(sec) || 0);
-  const h = Math.floor(safe / 3600);
-  const m = Math.floor((safe % 3600) / 60);
-  const s = Math.floor(safe % 60);
-  const ms = Math.round((safe - Math.floor(safe)) * 1000);
+export function formatSrtTime(sec) {
+  const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+  const h = Math.floor(msTotal / 3600000);
+  const m = Math.floor((msTotal % 3600000) / 60000);
+  const s = Math.floor((msTotal % 60000) / 1000);
+  const ms = msTotal % 1000;
   const pad = (n, len = 2) => String(n).padStart(len, "0");
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
 }
@@ -250,6 +264,14 @@ export async function remuxAudioToVideo({
 
   const hasSourceAudio = await videoHasAudioStream(absVideo);
   const effectiveMix = Boolean(mixOriginal) && hasSourceAudio;
+  const srcProbe = await probeMedia(absVideo).catch(() => null);
+  const srcVideoDur = Number(srcProbe?.format?.duration || 0);
+
+  // Never let FFmpeg overwrite its own input file in place
+  const samePath = absVideo === targetOut;
+  const writeTarget = samePath
+    ? path.join(path.dirname(targetOut), `.${path.basename(targetOut)}.${process.pid}.${Date.now()}.tmp.mp4`)
+    : targetOut;
 
   const args = ["-y", "-i", absVideo, "-i", absAudio];
   if (effectiveMix) {
@@ -268,14 +290,15 @@ export async function remuxAudioToVideo({
       "-ac", "2",
       "-shortest",
       "-movflags", "+faststart",
-      targetOut
+      writeTarget
     );
   } else {
     const vVol = safeFiniteNumber(voiceVolume, 1.0, 0.1, 3.0);
     const volPrefix = Math.abs(vVol - 1.0) > 0.001 ? `volume=${vVol.toFixed(3)},` : "";
+    // Pad trailing silence with apad and clamp to video duration so short voiceovers never truncate video frames
     const af = normalizeLoudness
-      ? `${volPrefix}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000`
-      : `${volPrefix}aresample=48000`;
+      ? `${volPrefix}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,apad`
+      : `${volPrefix}aresample=48000,apad`;
     args.push(
       "-map", "0:v:0",
       "-map", "1:a:0",
@@ -285,13 +308,23 @@ export async function remuxAudioToVideo({
       "-b:a", "256k",
       "-ar", "48000",
       "-ac", "2",
-      "-shortest",
+      ...(srcVideoDur > 0 ? ["-t", srcVideoDur.toFixed(3)] : ["-shortest"]),
       "-movflags", "+faststart",
-      targetOut
+      writeTarget
     );
   }
 
-  await execFileAsync(FFMPEG_BIN, args, { maxBuffer: 30 * 1024 * 1024 });
+  try {
+    await execFileAsync(FFMPEG_BIN, args, { maxBuffer: 30 * 1024 * 1024 });
+    if (samePath) {
+      fs.renameSync(writeTarget, targetOut);
+    }
+  } catch (err) {
+    if (samePath && fs.existsSync(writeTarget)) {
+      fs.unlinkSync(writeTarget);
+    }
+    throw err;
+  }
   const probed = await probeMedia(targetOut);
   return {
     videoPath: absVideo,
@@ -344,6 +377,18 @@ export async function generateVoiceover({
   if (!ALLOWED_AUTH_MODES.has(safeAuth)) {
     throw new Error(`Unsupported authMode "${authMode}". Allowed: oauth2, adc`);
   }
+  const safeDevice = String(device || "auto").toLowerCase();
+  if (!ALLOWED_DEVICES.has(safeDevice)) {
+    throw new Error(`Unsupported device "${device}". Allowed: ${Array.from(ALLOWED_DEVICES).join(", ")}`);
+  }
+  const safeTsLevel = String(timestampLevel || "word").toLowerCase();
+  if (!ALLOWED_TIMESTAMP_LEVELS.has(safeTsLevel)) {
+    throw new Error(`Unsupported timestampLevel "${timestampLevel}". Allowed: ${Array.from(ALLOWED_TIMESTAMP_LEVELS).join(", ")}`);
+  }
+  const safeTsLang = timestampLanguage ? String(timestampLanguage).trim() : "";
+  if (safeTsLang && !SAFE_LANG_RE.test(safeTsLang)) {
+    throw new Error(`Invalid timestampLanguage "${timestampLanguage}".`);
+  }
 
   const absRef = referenceAudio ? path.resolve(referenceAudio) : null;
   const absPrompt = promptAudio ? path.resolve(promptAudio) : null;
@@ -368,8 +413,7 @@ export async function generateVoiceover({
     : path.join(os.tmpdir(), `muse_voxcpm_${Date.now()}.wav`);
   fs.mkdirSync(path.dirname(targetWav), { recursive: true });
 
-  const tsJsonPath = targetWav.replace(/\.[^.]+$/, ".timestamps.json");
-  const srtOutPath = targetWav.replace(/\.[^.]+$/, ".srt");
+  const { tsJsonPath, srtOutPath } = deriveVoiceoverSidecarPaths(targetWav);
 
   if (backend === "colab") {
     const sessionName = `muse-vo-${Date.now().toString(36)}`;
@@ -392,8 +436,8 @@ export async function generateVoiceover({
         inferenceTimesteps: safeSteps,
         seed,
         timestamps,
-        timestampLevel,
-        timestampLanguage,
+        timestampLevel: safeTsLevel,
+        timestampLanguage: safeTsLang,
       }),
       "utf8"
     );
@@ -428,7 +472,7 @@ export async function generateVoiceover({
       "--output", targetWav,
       "--cfg-value", String(safeCfg),
       "--inference-timesteps", String(safeSteps),
-      "--device", String(device || "auto"),
+      "--device", safeDevice,
       "--no-denoiser",
     ];
     if (control && String(control).trim()) {
@@ -447,10 +491,10 @@ export async function generateVoiceover({
       cliArgs.push(
         "--timestamps",
         "--timestamp-output", tsJsonPath,
-        "--timestamp-level", String(timestampLevel || "word")
+        "--timestamp-level", safeTsLevel
       );
-      if (timestampLanguage) {
-        cliArgs.push("--timestamp-language", String(timestampLanguage));
+      if (safeTsLang) {
+        cliArgs.push("--timestamp-language", safeTsLang);
       }
     }
 

@@ -96,6 +96,9 @@ export async function runEpisodePipeline({
     hasUnifiedBgm,
     autoFix: hasUnifiedBgm && autoFixNoMusicForBgm,
   });
+  const patchedPromptByShotId = new Map(
+    (directorLint.patchedShots || []).map((p) => [p.shot_id, p.prompt])
+  );
 
   const targetSet = Array.isArray(onlyShotIds) && onlyShotIds.length > 0 ? new Set(onlyShotIds) : null;
 
@@ -181,14 +184,7 @@ export async function runEpisodePipeline({
 
     const aspectRatio = manifest.aspect_ratio || "9:16";
     const durationSec = Number(shot.duration_sec || 12);
-    const hasNoMusicGuard =
-      /\bno\s+(?:background\s+|bg\s+)?(?:music|bgm|score|soundtrack)\b|\bwithout\s+(?:background\s+)?(?:music|bgm)\b|\bmusic[- ]free\b|无背景音乐|无配乐|不要配乐|不要背景音乐|纯环境音/i.test(
-        shot.prompt
-      );
-    const shotPromptBase =
-      hasUnifiedBgm && autoFixNoMusicForBgm && !hasNoMusicGuard
-        ? `${shot.prompt.trim()}\nNo music; keep clean diegetic location acoustics only.`
-        : shot.prompt;
+    const shotPromptBase = patchedPromptByShotId.get(shot.shot_id) || shot.prompt;
     const fullPrompt = `Generate a ${durationSec}-second ${aspectRatio} video with Muse Video 2 (with synchronized native audio):\n${shotPromptBase}`;
 
     // Respect explicit primarySlot override; avoid dispatching video to legacy image-only assigned_slot (e.g. muse2)
@@ -216,15 +212,21 @@ export async function runEpisodePipeline({
 
     let finalResult = null;
     let videoFile = null;
-    let usedSlot = slotPlan[0];
+    let usedSlot = slotPlan[0] || initialSlot;
     let attempts = 0;
     let lastErr = null;
+    let prevAttemptWasBusy = false;
+    const failedErrorSlots = new Set();
 
     for (let attemptIdx = 0; attemptIdx < slotPlan.length; attemptIdx += 1) {
-      usedSlot = slotPlan[attemptIdx];
-      if (exhaustedSlots.has(usedSlot)) continue;
+      const candidateSlot = slotPlan[attemptIdx];
+      if (exhaustedSlots.has(candidateSlot) || failedErrorSlots.has(candidateSlot)) continue;
+      usedSlot = candidateSlot;
       attempts += 1;
-      if (attemptIdx > 0) busyRetriesTotal += 1;
+      if (prevAttemptWasBusy) {
+        busyRetriesTotal += 1;
+        prevAttemptWasBusy = false;
+      }
 
       try {
         const usedCfg = getSlotConfig(usedSlot);
@@ -250,10 +252,19 @@ export async function runEpisodePipeline({
           exhaustedSlots.add(usedSlot);
           continue;
         }
-        if (!res.serviceBusy) break;
+        if (res.serviceBusy) {
+          prevAttemptWasBusy = true;
+          continue;
+        }
+        break;
       } catch (err) {
         lastErr = err.message;
-        break;
+        failedErrorSlots.add(usedSlot);
+        // Continue to a different standby/failover slot if one exists in slotPlan
+        const hasOtherCandidate = slotPlan
+          .slice(attemptIdx + 1)
+          .some((s) => s !== usedSlot && !exhaustedSlots.has(s) && !failedErrorSlots.has(s));
+        if (!hasOtherCandidate) break;
       }
     }
 
@@ -337,7 +348,8 @@ export async function runEpisodePipeline({
       attempts,
       elapsedSec: finalResult.elapsedSec,
       waitedCooldownMs: finalResult.waitedCooldownMs,
-      appliedMistakeIds: finalResult.appliedMistakeIds,
+      appliedMistakeIds: finalResult.appliedMistakeIds || [],
+      appliedHighlightIds: finalResult.appliedHighlightIds || [],
       resolvedPermissionPrompts: finalResult.resolvedPermissionPrompts?.length || 0,
       clipPath: videoFile.path,
       lastFramePath: lastFrame?.framePath || null,
@@ -390,10 +402,11 @@ export async function runEpisodePipeline({
     });
   }
 
-  // Extract episode-level ending frame from the clean UNSUBTITLED last clip so Episode N+1 never inherits burned captions
+  // Extract episode-level ending frame ONLY from the true final shot of the episode (unsubtitled) so Episode N+1 never inherits an intermediate shot or burned captions
   let endingFramePath = null;
-  const tailSource =
-    (availableClips.length > 0 ? availableClips[availableClips.length - 1].path : null) || renderResult?.outputPath || null;
+  const lastManifestShot = updatedManifest.shots[updatedManifest.shots.length - 1];
+  const lastShotClipPath = lastManifestShot ? lastManifestShot.edited_clip_path || lastManifestShot.clip_path : null;
+  const tailSource = lastShotClipPath && fs.existsSync(lastShotClipPath) ? lastShotClipPath : null;
   if (tailSource) {
     const epEnd = await extractLastFrame(
       tailSource,

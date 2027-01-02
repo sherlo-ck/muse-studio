@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import {
+  assertSafeAttachmentFile,
   getConcurrencyConfig,
   getSlotConfig,
   loadAccountsConfig,
   loadSelectorsConfig,
+  redactProxyUrl,
   sanitizeFileSegment,
   writeJsonAtomic,
 } from "./config.mjs";
@@ -16,6 +18,10 @@ import {
   listMistakes,
   markMistakesSyncedForSlot,
 } from "./mistake-book.mjs";
+import { buildMuseHighlightBlock } from "./craft-review.mjs";
+import { assertSafeRemoteMediaUrlAsync } from "./providers/base.mjs";
+
+const MAX_MEDIA_DOWNLOAD_BYTES = 250 * 1024 * 1024;
 
 const slotQueues = new Map();
 const slotPendingCounts = new Map();
@@ -74,14 +80,26 @@ async function acquireFileLock(lockPath, label, timeoutMs = 60000) {
       try {
         const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
         if (info?.pid && !isProcessAlive(Number(info.pid))) {
-          fs.unlinkSync(lockPath);
+          const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+          try {
+            fs.renameSync(lockPath, stalePath);
+            fs.unlinkSync(stalePath);
+          } catch {
+            // another process already reclaimed the stale lock
+          }
           continue;
         }
       } catch {
         try {
           const st = fs.statSync(lockPath);
           if (Date.now() - st.mtimeMs > 15000) {
-            fs.unlinkSync(lockPath);
+            const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+            try {
+              fs.renameSync(lockPath, stalePath);
+              fs.unlinkSync(stalePath);
+            } catch {
+              // another process already reclaimed the stale lock
+            }
             continue;
           }
         } catch {
@@ -124,35 +142,44 @@ function readDispatchState(profilesRoot) {
   }
 }
 
-function recordDispatchOutcome(profilesRoot, { slotId, isVideoTask, serviceBusy, busyCooldownMs }) {
+async function recordDispatchOutcome(profilesRoot, { slotId, isVideoTask, serviceBusy, busyCooldownMs }) {
   const statePath = getDispatchStatePath(profilesRoot);
-  const now = Date.now();
-  const state = readDispatchState(profilesRoot);
-  state.lastTaskFinishedAt = now;
-  state.lastSlotId = slotId;
-  if (isVideoTask) {
-    state.lastVideoFinishedAt = now;
-  }
-  const nextCooldowns = {};
-  for (const [k, until] of Object.entries(state.slotCooldowns || {})) {
-    if (Number(until) > now) {
-      nextCooldowns[k] = Number(until);
-    }
-  }
-  if (serviceBusy) {
-    const cd = Math.max(0, Number(busyCooldownMs) || 0);
-    if (isVideoTask) {
-      state.lastVideoBusyAt = now;
-    }
-    if (cd > 0) {
-      nextCooldowns[slotId] = now + cd;
-    }
-  }
-  state.slotCooldowns = nextCooldowns;
+  const stateLockPath = path.join(profilesRoot, ".muse-dispatch-state.lock");
+  let release = null;
   try {
-    writeJsonAtomic(statePath, state);
+    release = await acquireFileLock(stateLockPath, "dispatch-state", 5000);
+  } catch {
+    // Proceed best-effort if state lock timed out
+  }
+  try {
+    const now = Date.now();
+    const state = readDispatchState(profilesRoot);
+    state.lastTaskFinishedAt = now;
+    state.lastSlotId = slotId;
+    if (isVideoTask) {
+      state.lastVideoFinishedAt = now;
+    }
+    const nextCooldowns = {};
+    for (const [k, until] of Object.entries(state.slotCooldowns || {})) {
+      if (Number(until) > now) {
+        nextCooldowns[k] = Number(until);
+      }
+    }
+    if (serviceBusy) {
+      const cd = Math.max(0, Number(busyCooldownMs) || 0);
+      if (isVideoTask) {
+        state.lastVideoBusyAt = now;
+      }
+      if (cd > 0) {
+        nextCooldowns[slotId] = now + cd;
+      }
+    }
+    state.slotCooldowns = nextCooldowns;
+    writeJsonAtomic(statePath, state, { mode: 0o600 });
   } catch {
     // ignore state write error
+  } finally {
+    if (release) release();
   }
 }
 
@@ -254,7 +281,7 @@ export async function withDispatchGate({ slotId, isVideoTask, respectCooldown = 
           outcomeBusy = Boolean(result?.serviceBusy);
           return result;
         } finally {
-          recordDispatchOutcome(cfg.profilesRoot, {
+          await recordDispatchOutcome(cfg.profilesRoot, {
             slotId,
             isVideoTask,
             serviceBusy: outcomeBusy,
@@ -346,7 +373,7 @@ function getSlotStatusSnapshot(slotId) {
     email: cfg.email,
     role: cfg.role,
     defaultMediaKind: cfg.default_media_kind || "any",
-    proxy: cfg.proxy || "(system/default)",
+    proxy: cfg.proxy ? redactProxyUrl(cfg.proxy) : "(system/default)",
     profileDir: cfg.profileDir,
     profileInitialized: profileHasData,
     queuedTasks: queued,
@@ -419,17 +446,13 @@ async function findFirstVisible(page, selectorList, timeoutMs = 4000) {
 async function detectPageGate(page, selectors) {
   const url = page.url();
   const bodyText = await page.evaluate(() => (document.body?.innerText || "").slice(0, 4000)).catch(() => "");
+  const isDisclosurePage = /\/disclosure\b|\/legal\b|\/privacy\b|\/terms\b/i.test(url);
 
-  if (url.includes("/access") && !url.includes("disclosure")) {
+  if (!isDisclosurePage) {
     for (const marker of selectors.waitlist_markers) {
       if (bodyText.includes(marker)) {
         return { blocked: "waitlist", message: "Hit Muse regional waitlist. Switch your proxy (e.g. Clash Verge) to a US node." };
       }
-    }
-  }
-  for (const marker of selectors.waitlist_markers) {
-    if (bodyText.includes(marker)) {
-      return { blocked: "waitlist", message: "Hit Muse regional waitlist. Switch your proxy (e.g. Clash Verge) to a US node." };
     }
   }
   for (const marker of selectors.login_wall_markers) {
@@ -656,31 +679,51 @@ async function downloadMediaFromContext(context, page, url, outDir, prefix, fall
   let contentType = "";
 
   if (/^https?:\/\//i.test(url)) {
-    const res = await context.request.get(url, { timeout: 120000 });
+    const safeUrl = await assertSafeRemoteMediaUrlAsync(url, { allowLocalhost: false });
+    const res = await context.request.get(safeUrl, { timeout: 120000, maxRedirects: 4 });
     if (!res.ok()) {
-      throw new Error(`HTTP ${res.status()} fetching ${url}`);
+      throw new Error(`HTTP ${res.status()} fetching ${safeUrl}`);
+    }
+    const finalUrl = res.url();
+    if (finalUrl && finalUrl !== safeUrl) {
+      await assertSafeRemoteMediaUrlAsync(finalUrl, { allowLocalhost: false });
+    }
+    const declaredLen = Number(res.headers()["content-length"] || 0);
+    if (declaredLen > MAX_MEDIA_DOWNLOAD_BYTES) {
+      throw new Error(`Remote media size (${declaredLen} bytes) exceeds ${MAX_MEDIA_DOWNLOAD_BYTES} byte safety cap.`);
     }
     contentType = res.headers()["content-type"] || "";
     buffer = await res.body();
-  } else {
-    const result = await page.evaluate(async (targetUrl) => {
-      const res = await fetch(targetUrl, { credentials: "include" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("FileReader failed"));
-        reader.readAsDataURL(blob);
-      });
-      const commaIdx = dataUrl.indexOf(",");
-      return {
-        contentType: blob.type || res.headers.get("content-type") || "",
-        base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "",
-      };
-    }, url);
+    if (buffer.length > MAX_MEDIA_DOWNLOAD_BYTES) {
+      throw new Error(`Downloaded media (${buffer.length} bytes) exceeds ${MAX_MEDIA_DOWNLOAD_BYTES} byte safety cap.`);
+    }
+  } else if (/^blob:/i.test(url)) {
+    const result = await page.evaluate(
+      async ({ targetUrl, maxBytes }) => {
+        const res = await fetch(targetUrl, { credentials: "include" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (blob.size > maxBytes) {
+          throw new Error(`Blob media size (${blob.size} bytes) exceeds ${maxBytes} byte safety cap.`);
+        }
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("FileReader failed"));
+          reader.readAsDataURL(blob);
+        });
+        const commaIdx = dataUrl.indexOf(",");
+        return {
+          contentType: blob.type || res.headers.get("content-type") || "",
+          base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "",
+        };
+      },
+      { targetUrl: url, maxBytes: MAX_MEDIA_DOWNLOAD_BYTES }
+    );
     contentType = result.contentType;
     buffer = Buffer.from(result.base64, "base64");
+  } else {
+    throw new Error(`Blocked unsupported media URL scheme: ${String(url).slice(0, 64)}`);
   }
 
   const ext = guessExtension(contentType, url, fallbackKind);
@@ -1000,6 +1043,8 @@ export async function dispatchToSlot({
   mistakeTags = [],
   injectMistakes = true,
   maxMistakeRules = 6,
+  injectHighlights = true,
+  maxHighlightRecipes = 3,
   permissionPolicy,
   timeoutMs,
   visible = false,
@@ -1010,13 +1055,7 @@ export async function dispatchToSlot({
   const effectivePermissionPolicy = permissionPolicy || slotCfg.permissionPromptPolicy || "deny";
   const isVideoTask =
     expectMedia === "video" || (expectMedia === "any" && slotCfg.default_media_kind === "video");
-  const absAttachments = attachments.map((p) => {
-    const abs = path.resolve(p);
-    if (!fs.existsSync(abs)) {
-      throw new Error(`Attachment not found: ${abs}`);
-    }
-    return abs;
-  });
+  const absAttachments = attachments.map((p) => assertSafeAttachmentFile(p, { allowedKinds: ["image", "video"] }));
 
   const targetOutDir = outputDir
     ? path.resolve(outputDir)
@@ -1026,8 +1065,10 @@ export async function dispatchToSlot({
 
   let appliedMistakeIds = [];
   let mistakeBlock = "";
+  let appliedHighlightIds = [];
+  let highlightBlock = "";
+  const mediaKind = isVideoTask ? "video" : expectMedia === "image" ? "image" : slotCfg.default_media_kind || "any";
   if (injectMistakes && expectMedia !== "none") {
-    const mediaKind = isVideoTask ? "video" : expectMedia === "image" ? "image" : slotCfg.default_media_kind || "any";
     const built = buildMuseMistakeBlock({
       prompt,
       mediaKind,
@@ -1038,10 +1079,22 @@ export async function dispatchToSlot({
     mistakeBlock = built.blockText;
     appliedMistakeIds = built.appliedIds;
   }
+  if (injectHighlights && expectMedia !== "none") {
+    const builtHl = buildMuseHighlightBlock({
+      prompt,
+      mediaKind,
+      project,
+      tags: mistakeTags,
+      maxRecipes: maxHighlightRecipes,
+    });
+    highlightBlock = builtHl.blockText;
+    appliedHighlightIds = builtHl.appliedIds;
+  }
 
   const promptParts = [];
   if (useSystemPrefix && slotCfg.system_prefix) promptParts.push(slotCfg.system_prefix);
   if (mistakeBlock) promptParts.push(mistakeBlock);
+  if (highlightBlock) promptParts.push(highlightBlock);
   promptParts.push(prompt);
   const fullPrompt = promptParts.join("\n\n");
 
@@ -1222,10 +1275,41 @@ export async function dispatchToSlot({
         }
 
         const generating = await isStillGenerating(page, selectors);
-        // Fast-fail if Muse explicitly replies that video/image service is busy, quota exhausted, or message delivery is stuck
+        // Fast-fail if Muse explicitly replies AFTER our sent prompt that video/image service is busy, quota exhausted, or message delivery is stuck
         if (!generating) {
           const tailText = await page
-            .evaluate((prevLen) => (document.body?.innerText || "").slice(Math.max(0, prevLen - 100)), baselineBodyLen)
+            .evaluate(
+              ({ snippets, prevLen }) => {
+                const vw = window.innerWidth || 1280;
+                const nodes = Array.from(document.querySelectorAll("div, p, span, article"));
+                let promptNode = null;
+                for (let i = nodes.length - 1; i >= 0; i -= 1) {
+                  const el = nodes[i];
+                  if (el.children.length > 4) continue;
+                  const txt = el.innerText || "";
+                  if (snippets.some((sn) => txt.includes(sn))) {
+                    promptNode = el;
+                    break;
+                  }
+                }
+                if (promptNode) {
+                  const afterParts = [];
+                  for (const el of nodes) {
+                    if (el.children.length > 3) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0 || r.left < 80 || r.left > vw * 0.64) continue;
+                    if (promptNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                      const t = (el.innerText || "").trim();
+                      if (t) afterParts.push(t);
+                    }
+                  }
+                  return afterParts.join("\n").slice(0, 4000);
+                }
+                const full = document.body?.innerText || "";
+                return full.length > prevLen ? full.slice(prevLen) : "";
+              },
+              { snippets: promptSnippets, prevLen: baselineBodyLen }
+            )
             .catch(() => "");
           const deliveryStuck = /未确认送达|Message not delivered/i.test(tailText);
           const hitQuota =
@@ -1394,9 +1478,9 @@ export async function dispatchToSlot({
         expectMedia === "none"
           ? []
           : expectMedia === "video"
-            ? [...discoveredMedia.filter((m) => m.kind === "video"), ...discoveredMedia.filter((m) => m.kind !== "video")]
+            ? discoveredMedia.filter((m) => m.kind === "video")
             : expectMedia === "image"
-              ? [...discoveredMedia.filter((m) => m.kind === "image"), ...discoveredMedia.filter((m) => m.kind !== "image")]
+              ? discoveredMedia.filter((m) => m.kind === "image")
               : discoveredMedia;
 
       let idx = 1;
@@ -1440,6 +1524,7 @@ export async function dispatchToSlot({
         serialMode,
         waitedCooldownMs,
         appliedMistakeIds,
+        appliedHighlightIds,
         resolvedPermissionPrompts,
         serviceBusy,
         quotaExceeded,
@@ -1497,28 +1582,35 @@ export async function syncMistakesToMuseSlot({
     };
   }
 
-  const memoryPrompt = buildMuseMemorySyncPrompt(pending);
+  const syncToken = `sync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const memoryPrompt = buildMuseMemorySyncPrompt(pending, { ackToken: syncToken });
   const res = await dispatchToSlot({
     slotId,
     prompt: memoryPrompt,
     expectMedia: "none",
-    newChat: false,
+    newChat: true,
     useSystemPrefix: false,
     injectMistakes: false,
+    injectHighlights: false,
     respectCooldown: true,
     visible,
     timeoutMs,
   });
 
   const ids = pending.map((e) => e.id);
-  if (!res.timedOut && !res.serviceBusy) {
+  const ackConfirmed =
+    !res.timedOut &&
+    !res.serviceBusy &&
+    Boolean(res.assistantText && (res.assistantText.includes(syncToken) || /\bACK\b|rules stored|已记住|已保存|收到/i.test(res.assistantText)));
+  if (ackConfirmed) {
     markMistakesSyncedForSlot(slotId, ids, { project });
   }
 
   return {
     slotId,
-    syncedCount: !res.timedOut && !res.serviceBusy ? ids.length : 0,
-    syncedIds: ids,
+    syncedCount: ackConfirmed ? ids.length : 0,
+    syncedIds: ackConfirmed ? ids : [],
+    ackConfirmed,
     alreadyUpToDate: false,
     assistantText: res.assistantText,
     timedOut: res.timedOut,

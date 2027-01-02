@@ -90,11 +90,14 @@ export function buildSlotPlanForShot({
     }
   }
 
-  const slotPlan = [chosenPrimary];
-  for (let r = 0; r < maxBusyRetries; r += 1) {
+  const slotPlan = [];
+  if (!exhaustedSlots.has(chosenPrimary)) {
     slotPlan.push(chosenPrimary);
+    for (let r = 0; r < maxBusyRetries; r += 1) {
+      slotPlan.push(chosenPrimary);
+    }
   }
-  if (standbySlot && !slotPlan.includes(standbySlot)) {
+  if (standbySlot && !exhaustedSlots.has(standbySlot) && !slotPlan.includes(standbySlot)) {
     slotPlan.push(standbySlot);
   }
   if (allowCrossProviderFailover) {
@@ -126,6 +129,8 @@ export async function dispatchMediaTask({
   mistakeTags = [],
   injectMistakes = true,
   maxMistakeRules = 6,
+  injectHighlights = true,
+  maxHighlightRecipes = 3,
   permissionPolicy,
   timeoutMs,
   visible = false,
@@ -148,6 +153,8 @@ export async function dispatchMediaTask({
       mistakeTags,
       injectMistakes,
       maxMistakeRules,
+      injectHighlights,
+      maxHighlightRecipes,
       permissionPolicy,
       timeoutMs,
       visible,
@@ -166,6 +173,8 @@ export async function dispatchMediaTask({
     mistakeTags,
     injectMistakes,
     maxMistakeRules,
+    injectHighlights,
+    maxHighlightRecipes,
     timeoutMs,
   });
 }

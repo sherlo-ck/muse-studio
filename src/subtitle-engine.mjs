@@ -70,8 +70,11 @@ export async function probeVideoInfo(filePath) {
  * so the director agent can inspect facial/wardrobe consistency and motion artifacts with read_file.
  */
 export async function inspectClipContactSheet(videoPath, outputImagePath, { cols = 3, rows = 2, tileWidth = 360 } = {}) {
+  const safeCols = Math.max(1, Math.min(8, Math.round(Number(cols) || 3)));
+  const safeRows = Math.max(1, Math.min(8, Math.round(Number(rows) || 2)));
+  const safeTileWidth = Math.max(120, Math.min(1080, Math.round((Number(tileWidth) || 360) / 2) * 2));
   const info = await probeVideoInfo(videoPath);
-  const totalFrames = cols * rows;
+  const totalFrames = safeCols * safeRows;
   const duration = Math.max(0.2, info.durationSec);
   const outPath = outputImagePath
     ? path.resolve(outputImagePath)
@@ -85,13 +88,14 @@ export async function inspectClipContactSheet(videoPath, outputImagePath, { cols
       const ratio = totalFrames === 1 ? 0.5 : i / (totalFrames - 1);
       // Avoid seeking right at EOF where ffmpeg may produce 0 frames
       const ts = Math.max(0, Math.min(duration - 0.08, duration * ratio));
-      const framePath = path.join(tmpDir, `f_${String(i).padStart(2, "0")}.png`);
+      const seqIdx = frameFiles.length;
+      const framePath = path.join(tmpDir, `f_${String(seqIdx).padStart(2, "0")}.png`);
       await runFfmpeg([
         "-y",
         "-ss", ts.toFixed(3),
         "-i", info.path,
         "-frames:v", "1",
-        "-vf", `scale=${tileWidth}:-2:flags=lanczos`,
+        "-vf", `scale=${safeTileWidth}:-2:flags=lanczos`,
         framePath,
       ]).catch(async () => {
         // Fallback to first frame if EOF seek fails on ultra-short clips
@@ -99,11 +103,11 @@ export async function inspectClipContactSheet(videoPath, outputImagePath, { cols
           "-y",
           "-i", info.path,
           "-frames:v", "1",
-          "-vf", `scale=${tileWidth}:-2:flags=lanczos`,
+          "-vf", `scale=${safeTileWidth}:-2:flags=lanczos`,
           framePath,
-        ]);
+        ]).catch(() => {});
       });
-      if (fs.existsSync(framePath)) {
+      if (fs.existsSync(framePath) && fs.statSync(framePath).size > 0) {
         frameFiles.push(framePath);
       }
     }
@@ -115,7 +119,7 @@ export async function inspectClipContactSheet(videoPath, outputImagePath, { cols
     await runFfmpeg([
       "-y",
       "-i", path.join(tmpDir, "f_%02d.png"),
-      "-vf", `tile=${cols}x${rows}:padding=8:margin=8:color=0x111111`,
+      "-vf", `tile=${safeCols}x${safeRows}:padding=8:margin=8:color=0x111111`,
       "-frames:v", "1",
       outPath,
     ]);
@@ -124,7 +128,7 @@ export async function inspectClipContactSheet(videoPath, outputImagePath, { cols
       ...info,
       contactSheetPath: outPath,
       framesExtracted: frameFiles.length,
-      grid: `${cols}x${rows}`,
+      grid: `${safeCols}x${safeRows}`,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -315,8 +319,10 @@ export async function buildSubtitlesFromManifest(
     if (Array.isArray(shot.dialogue_cues) && shot.dialogue_cues.length > 0) {
       for (const relCue of shot.dialogue_cues) {
         if (!relCue || !relCue.text) continue;
-        const shiftedStart = Math.max(0, (Number(relCue.start) || 0) - trimIn);
-        const shiftedEnd = Math.min(duration, (Number(relCue.end) || duration + trimIn) - trimIn);
+        const rawStart = Number(relCue.start);
+        const rawEnd = Number(relCue.end);
+        const shiftedStart = Math.max(0, (Number.isFinite(rawStart) ? rawStart : 0) - trimIn);
+        const shiftedEnd = Math.min(duration, (Number.isFinite(rawEnd) ? rawEnd : duration + trimIn) - trimIn);
         if (shiftedEnd <= shiftedStart + 0.04) continue;
         cues.push({
           start: Number((effectiveStart + shiftedStart).toFixed(3)),
@@ -403,11 +409,19 @@ export async function transcribeWithWhisper(videoPath, { modelPath, language = "
     throw new Error(`Video not found: ${absVideo}`);
   }
   let bin = null;
+  let binKind = null;
   for (const candidate of ["whisper-cli", "whisper"]) {
+    const resolved = resolveBinary(candidate);
+    if (path.isAbsolute(resolved) && fs.existsSync(resolved)) {
+      bin = resolved;
+      binKind = candidate;
+      break;
+    }
     try {
       const { stdout } = await execFileAsync("which", [candidate]);
       if (stdout.trim()) {
-        bin = candidate;
+        bin = stdout.trim();
+        binKind = candidate;
         break;
       }
     } catch {
@@ -419,7 +433,7 @@ export async function transcribeWithWhisper(videoPath, { modelPath, language = "
       "Local whisper-cli is not installed. Either install it via `brew install whisper-cpp`, or omit use_whisper to generate subtitles directly from shot-manifest.json / custom cues."
     );
   }
-  if (bin === "whisper-cli" && !modelPath) {
+  if (binKind === "whisper-cli" && !modelPath) {
     throw new Error("whisper-cli requires model_path (e.g. path to ggml-base.bin or ggml-medium.bin).");
   }
 
@@ -428,7 +442,7 @@ export async function transcribeWithWhisper(videoPath, { modelPath, language = "
   const outPrefix = path.join(tmpDir, "transcript");
   try {
     await runFfmpeg(["-y", "-i", absVideo, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath]);
-    if (bin === "whisper-cli") {
+    if (binKind === "whisper-cli") {
       await execFileAsync(bin, ["-m", path.resolve(modelPath), "-f", wavPath, "-l", language, "-osrt", "-of", outPrefix], {
         maxBuffer: 20 * 1024 * 1024,
       });
@@ -458,7 +472,16 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
     .replace(/\n/g, "<br/>");
+}
+
+function getHeadlessChromeArgs() {
+  const args = ["--disable-gpu"];
+  if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
+    args.push("--no-sandbox");
+  }
+  return args;
 }
 
 function sanitizeCssColor(val, fallback) {
@@ -490,7 +513,7 @@ async function renderSubtitleOverlayPngs(cues, { width, height, aspectRatio, out
   const browser = await chromium.launch({
     channel: cfg.chrome_channel || "chrome",
     headless: true,
-    args: ["--no-sandbox", "--disable-gpu"],
+    args: getHeadlessChromeArgs(),
   });
 
   const pngPaths = [];
@@ -575,7 +598,7 @@ export async function renderTitleBannerOverlayPng({
   const browser = await chromium.launch({
     channel: cfg.chrome_channel || "chrome",
     headless: true,
-    args: ["--no-sandbox", "--disable-gpu"],
+    args: getHeadlessChromeArgs(),
   });
   try {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
@@ -721,8 +744,8 @@ export async function burnSubtitlesToVideo({
         "-map", "[vout]",
         "-map", "0:a?",
         "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", String(crf),
+        "-preset", isLast ? "medium" : "ultrafast",
+        "-crf", isLast ? String(crf) : "10",
         "-pix_fmt", "yuv420p",
         "-colorspace", "bt709",
         "-color_trc", "bt709",
@@ -789,8 +812,19 @@ export async function inspectClipTechnicalHealth(videoPath) {
       if (sm) silStarts.push(Number(sm[1]));
       const em = line.match(/silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/);
       if (em) {
-        const start = silStarts.length > 0 ? silStarts.pop() : Math.max(0, Number(em[1]) - Number(em[2]));
+        const start = silStarts.length > 0 ? silStarts.shift() : Math.max(0, Number(em[1]) - Number(em[2]));
         silenceIntervals.push({ start: Number(start.toFixed(2)), end: Number(Number(em[1]).toFixed(2)), duration: Number(Number(em[2]).toFixed(2)) });
+      }
+    }
+    // Close trailing silence extending to EOF (FFmpeg emits silence_start without silence_end at EOF)
+    while (silStarts.length > 0 && info.durationSec > 0) {
+      const start = silStarts.shift();
+      if (info.durationSec > start + 0.05) {
+        silenceIntervals.push({
+          start: Number(start.toFixed(2)),
+          end: Number(info.durationSec.toFixed(2)),
+          duration: Number((info.durationSec - start).toFixed(2)),
+        });
       }
     }
   } catch (err) {
@@ -920,6 +954,8 @@ export async function buildEpisodeOverviewSheet(
   outputImagePath,
   { framesPerClip = 3, tileWidth = 260 } = {}
 ) {
+  const safeFramesPerClip = Math.max(1, Math.min(8, Math.round(Number(framesPerClip) || 3)));
+  const safeTileWidthInput = Math.max(120, Math.min(720, Math.round(Number(tileWidth) || 260)));
   const valid = (clipEntries || []).filter((c) => c && c.path && fs.existsSync(c.path));
   if (valid.length === 0) {
     throw new Error("No valid clips supplied for episode overview sheet.");
@@ -933,19 +969,20 @@ export async function buildEpisodeOverviewSheet(
     const firstInfo = await probeVideoInfo(valid[0].path);
     const srcW = firstInfo.video?.width || 720;
     const srcH = firstInfo.video?.height || 1280;
-    const targetTileW = Math.max(120, Math.round(tileWidth / 2) * 2);
+    const targetTileW = Math.max(120, Math.round(safeTileWidthInput / 2) * 2);
     const targetTileH = Math.max(120, Math.round(((targetTileW * srcH) / srcW) / 2) * 2);
     const uniformVf = `scale=${targetTileW}:${targetTileH}:flags=lanczos:force_original_aspect_ratio=decrease,pad=${targetTileW}:${targetTileH}:(ow-iw)/2:(oh-ih)/2:color=0x111111`;
 
     let idx = 0;
     const rowOrder = [];
     for (const item of valid) {
-      const info = await probeVideoInfo(item.path);
+      const info = await probeVideoInfo(item.path).catch(() => null);
+      if (!info) continue;
       const dur = Math.max(0.4, info.durationSec);
       rowOrder.push({ shot_id: item.shot_id || path.basename(item.path), durationSec: dur });
-      for (let j = 0; j < framesPerClip; j += 1) {
+      for (let j = 0; j < safeFramesPerClip; j += 1) {
         // Sample at ~12%, ~51%, ~90% of each clip (start action, mid beat, end pose/dialogue)
-        const ratio = framesPerClip === 1 ? 0.5 : 0.12 + (j / (framesPerClip - 1)) * 0.78;
+        const ratio = safeFramesPerClip === 1 ? 0.5 : 0.12 + (j / (safeFramesPerClip - 1)) * 0.78;
         const ts = Math.max(0, Math.min(dur - 0.1, dur * ratio));
         const framePath = path.join(tmpDir, `tile_${String(idx).padStart(4, "0")}.png`);
         await runFfmpeg([
@@ -962,24 +999,39 @@ export async function buildEpisodeOverviewSheet(
             "-frames:v", "1",
             "-vf", uniformVf,
             framePath,
-          ]);
+          ]).catch(async () => {
+            // Synthesize dark placeholder tile so a corrupt frame never breaks %04d sequence continuity
+            await runFfmpeg([
+              "-y",
+              "-f", "lavfi",
+              "-i", `color=c=0x111111:s=${targetTileW}x${targetTileH}:d=0.1`,
+              "-frames:v", "1",
+              framePath,
+            ]).catch(() => {});
+          });
         });
-        idx += 1;
+        if (fs.existsSync(framePath) && fs.statSync(framePath).size > 0) {
+          idx += 1;
+        }
       }
+    }
+
+    if (idx === 0 || rowOrder.length === 0) {
+      throw new Error("Could not extract any overview frames from supplied clips.");
     }
 
     await runFfmpeg([
       "-y",
       "-i", path.join(tmpDir, "tile_%04d.png"),
-      "-vf", `tile=${framesPerClip}x${valid.length}:padding=6:margin=6:color=0x111111`,
+      "-vf", `tile=${safeFramesPerClip}x${rowOrder.length}:padding=6:margin=6:color=0x111111`,
       "-frames:v", "1",
       outPath,
     ]);
 
     return {
       overviewSheetPath: outPath,
-      rows: valid.length,
-      cols: framesPerClip,
+      rows: rowOrder.length,
+      cols: safeFramesPerClip,
       shotOrder: rowOrder,
       bytes: fs.statSync(outPath).size,
     };
